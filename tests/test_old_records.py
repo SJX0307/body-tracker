@@ -16,7 +16,8 @@ class OldRecordsTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         folder = Path(tmp.name)
         self.files = {"PROFILE_FILE": folder / "body_profile.json", "RECORD_FILE": folder / "body_records.json",
-                      "WEIGHT_FILE": folder / "body_weights.json", "EXCEL_FILE": folder / "body_records.xlsx"}
+                      "WEIGHT_FILE": folder / "body_weights.json",
+                      "CHEAT_FILE": folder / "body_cheat_days.json", "EXCEL_FILE": folder / "body_records.xlsx"}
         for name, path in self.files.items():
             patcher = mock.patch.object(bs, name, path)
             patcher.start()
