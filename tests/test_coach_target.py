@@ -89,7 +89,7 @@ class CoachMenuTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        for name in ("PROFILE_FILE", "RECORD_FILE", "WEIGHT_FILE", "EXCEL_FILE"):
+        for name in ("PROFILE_FILE", "RECORD_FILE", "WEIGHT_FILE", "CHEAT_FILE", "EXCEL_FILE"):
             patcher = mock.patch.object(bs, name, Path(folder.name) / getattr(bs, name).name)
             patcher.start()
             self.addCleanup(patcher.stop)

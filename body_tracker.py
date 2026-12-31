@@ -12,6 +12,7 @@ BASE_DIR = Path(__file__).resolve().parent
 PROFILE_FILE = BASE_DIR / "body_profile.json"  # 個人資料
 RECORD_FILE = BASE_DIR / "body_records.json"   # 飲食 / 運動記錄
 WEIGHT_FILE = BASE_DIR / "body_weights.json"   # 體重記錄 {日期: 公斤}
+CHEAT_FILE = BASE_DIR / "body_cheat_days.json"  # 作弊日 [日期, ...]，沒有這個檔案就是沒有作弊日
 EXCEL_FILE = BASE_DIR / "body_records.xlsx"    # 匯出的 Excel
 KNOWLEDGE_FILE = BASE_DIR / "docs" / "knowledge.md"     # 身體知識 (每個 ## 是一個主題)
 
@@ -41,6 +42,7 @@ MIN_ENERGY_AVAILABILITY = 30   # (攝取 - 運動消耗) / 除脂體重，低於
 EXTREME_DEFICIT = 600          # 單日赤字超過此值視為過大
 BALANCE_MARGIN = 100           # 估算誤差內視為持平
 MIN_LIFT_DAYS = 2              # 7 天內建議的重訓天數
+CHEAT_GAP_DAYS = 7             # 兩個作弊日建議至少相隔幾天 (依據見 docs/knowledge.md)
 
 
 class BodySystem:
@@ -81,6 +83,15 @@ class BodySystem:
         carbs = max((kcal - protein * 4 - fat * 9) / 4, 0)
         return {"kcal": kcal, "protein": protein, "fat": fat, "carbs": carbs}
 
+    def cheat_range(self, exercise_burn: float) -> dict:
+        """作弊日的建議範圍 {項目: (下限, 上限)}：從平常的目標到當天總消耗 (不增不減)，
+        多出來的熱量給碳水，蛋白質和脂肪照平常的目標"""
+        target = self.daily_target(exercise_burn)
+        low = max(target["kcal"], MIN_ENERGY_AVAILABILITY * self.lean_mass + exercise_burn)  # 不低於吃太少的界線
+        high = max(self.tdee + exercise_burn, low)
+        carbs = tuple(target["carbs"] + (kcal - target["kcal"]) / 4 for kcal in (low, high))
+        return {"kcal": (low, high), "carbs": carbs, "protein": target["protein"], "fat": target["fat"]}
+
     def coach_notes(self, exercise_burn: float) -> list:
         """教練目標的熱量偏低時的安全提醒"""
         if not self.coach:
@@ -96,8 +107,9 @@ class BodySystem:
                          "請問教練是否要多吃")
         return notes
 
-    def judge(self, total: dict, lift_days: int, finished: bool) -> tuple:
-        """回傳 (能量平衡, 判定, 提醒清單)。finished=False 代表這一天還沒結束"""
+    def judge(self, total: dict, lift_days: int, finished: bool, cheat: bool = False) -> tuple:
+        """回傳 (能量平衡, 判定, 提醒清單)。finished=False 代表這一天還沒結束。
+        cheat=True (作弊日) 只是不判定吃太多，吃太少等提醒照常"""
         balance = total["kcal"] - (self.tdee + total["burn"])
         if not total["kcal"]:
             return balance, "未記錄飲食", []
@@ -123,6 +135,8 @@ class BodySystem:
                       else f"有赤字，但保肌條件不足：{'、'.join(missing)}")
         elif balance <= BALANCE_MARGIN:
             result = "熱量約略持平"
+        elif cheat:
+            result = "熱量盈餘，不判定為吃太多"
         else:
             result = ("熱量盈餘（有利增肌，但減脂會停下來）" if not missing
                       else f"熱量盈餘，且{'、'.join(missing)}")
@@ -251,6 +265,10 @@ def load_records() -> list:
     return [fill_record(r) for r in records]
 
 
+def load_cheat_days() -> set:
+    return set(load_json(CHEAT_FILE, []))
+
+
 def save_json(path: Path, data):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -259,7 +277,7 @@ def save_json(path: Path, data):
 
 def backup_and_clear():
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    for path in (RECORD_FILE, WEIGHT_FILE, EXCEL_FILE):
+    for path in (RECORD_FILE, WEIGHT_FILE, CHEAT_FILE, EXCEL_FILE):
         if path.exists():
             backup = path.with_name(f"{path.stem}_backup_{stamp}{path.suffix}")
             number = 2
@@ -547,6 +565,25 @@ def add_weight(weights: dict, day: str):
         print("已記錄 (同一天重複輸入會覆蓋)")
 
 
+def toggle_cheat_day(cheat_days: set, day: str):
+    """標記或取消作弊日"""
+    marked = day in cheat_days
+    if not ask_yes_no(f"{day} 已是作弊日，要取消嗎？" if marked else f"把 {day} 標記為作弊日？"):
+        print("未變更")
+        return
+    changed = cheat_days ^ {day}
+    save_json(CHEAT_FILE, sorted(changed))
+    cheat_days ^= {day}  # 存檔成功才更新記憶體
+    if marked:
+        print("已取消作弊日")
+        return
+    print("已標記為作弊日")
+    near = [d for d in cheat_days if d != day and days_back(day, CHEAT_GAP_DAYS) < d < days_back(day, -CHEAT_GAP_DAYS)]
+    if near:
+        print(f"參考：{'、'.join(sorted(near))} 也是作弊日，一般建議相隔 {CHEAT_GAP_DAYS} 天以上")
+    print("若曾有飲食失調，或常常吃到停不下來，先不要安排作弊日，請找醫師或營養師討論")
+
+
 def delete_entries(records: list, day: str):
     """列出指定日期的記錄，讓使用者刪掉輸入錯的那幾筆 (其他日期不受影響)"""
     while True:
@@ -575,15 +612,24 @@ def delete_entries(records: list, day: str):
                 print("  已刪除")
 
 
-def show_summary(profile: dict, records: list, weights: dict, day: str):
+def show_summary(profile: dict, records: list, weights: dict, day: str, cheat_days=()):
     me = BodySystem(profile, weight_on(weights, day))
     total = summarize([r for r in records if r["date"] == day])
     target = me.daily_target(total["burn"])
     finished = day < date.today().isoformat()
     lifted = lift_days(records, day)
-    balance, result, warnings = me.judge(total, lifted, finished)
+    cheat = day in cheat_days
+    balance, result, warnings = me.judge(total, lifted, finished, cheat)
 
-    print(f"\n===== {day} 累計 =====")
+    print(f"\n===== {day} 累計{' (作弊日)' if cheat else ''} =====")
+    if cheat:
+        advice = me.cheat_range(total["burn"])
+        (low, high), (carbs_low, carbs_high) = advice["kcal"], advice["carbs"]
+        print("作弊日：照常記錄，不判定吃太多。其他天照原本的目標，不用刻意少吃或多運動來補償")
+        print(f"作弊日建議範圍：熱量 {low:.0f}-{high:.0f} kcal，蛋白質 {advice['protein']:.0f}g 以上，"
+              f"脂肪約 {advice['fat']:.0f}g，碳水 {carbs_low:.0f}-{carbs_high:.0f}g (知識庫：作弊日怎麼吃)")
+        if total["kcal"] > high + BALANCE_MARGIN:
+            print(f"比建議範圍多 {total['kcal'] - high:.0f} kcal，供參考；接下來照平常的目標吃就好")
     print(f"運動：{total['exercise'] or '無'}")
     print(f"運動消耗 {total['burn']:.0f} kcal，總消耗 {me.tdee + total['burn']:.0f} kcal")
     if me.coach:
@@ -591,6 +637,8 @@ def show_summary(profile: dict, records: list, weights: dict, day: str):
     for key, label, unit in NUTRIENTS:
         left = target[key] - total[key]
         status = f"還可吃 {left:.0f}{unit}" if left >= 0 else f"已超過 {-left:.0f}{unit}"
+        if cheat and left < 0:
+            status = f"比目標多 {-left:.0f}{unit}"
         if key in ("protein", "fat"):  # 這兩項是下限，超過不算問題
             status = f"還差 {left:.0f}{unit}" if left > 0 else "已達標"
         print(f"{label}：已攝取 {total[key]:.0f} / 目標 {target[key]:.0f}{unit} → {status}")
@@ -642,6 +690,7 @@ COLORS = {"gray": ("595959", "EDEDED"), "blue": ("2F5597", "D9E2F3"),
 LEFT_COLUMNS = ("運動內容", "結果")                 # 這些欄靠左對齊
 # 儲存格樣式編號 (對應 styles_xml 的 cellXfs)
 CENTER, LEFT_WRAP, DATE, DECIMAL, INTEGER, FIRST_HEADER = 1, 2, 3, 4, 5, 6
+CHEAT_LABEL = "作弊日"                             # 作弊日的「結果」欄以此開頭
 
 
 def styles_xml() -> str:
@@ -731,13 +780,15 @@ def sheet_xml(name: str, rows: list) -> str:
     cols = "".join(f'<col min="{i}" max="{i}" customWidth="1" width="{round(w * 1.15) + 4}"/>'
                    for i, w in enumerate(widths, 1))
 
-    # 剩餘額度變成負數 (超標) 時標紅
+    # 剩餘額度變成負數 (超標) 時標紅；作弊日保留數字但不標紅
     remaining = [letter for letter, h in zip(letters, heads) if h.startswith("剩餘")]
     highlight = ""
     if remaining:
+        result = letters[heads.index("結果")]
         highlight = (f'<conditionalFormatting sqref="{remaining[0]}3:{remaining[-1]}{len(rows) + 1}">'
-                     '<cfRule type="cellIs" dxfId="0" priority="1" operator="lessThan">'
-                     '<formula>0</formula></cfRule></conditionalFormatting>')
+                     '<cfRule type="expression" dxfId="0" priority="1">'
+                     f'<formula>AND({remaining[0]}3&lt;0,LEFT(${result}3,{len(CHEAT_LABEL)})&lt;&gt;'
+                     f'"{CHEAT_LABEL}")</formula></cfRule></conditionalFormatting>')
 
     merge_xml = "".join(f'<mergeCell ref="{m}"/>' for m in merges)
     return ('<?xml version="1.0" encoding="UTF-8"?>'
@@ -786,17 +837,20 @@ def write_xlsx(path: Path, sheets: dict):
             z.writestr(name, content)
 
 
-def export_excel(profile: dict, records: list, weights: dict):
+def export_excel(profile: dict, records: list, weights: dict, cheat_days=()):
     daily = [["第幾天", "日期", "體重kg", "攝取kcal", "蛋白質g", "脂肪g", "碳水g", "運動消耗kcal",
               "能量平衡kcal", "剩餘kcal", "剩餘蛋白質g", "剩餘脂肪g", "剩餘碳水g", "運動內容", "結果"]]
     by_date = group_by_date(records)
-    days = sorted(set(by_date) | set(weights))
+    days = sorted(set(by_date) | set(weights) | set(cheat_days))
     first = date.fromisoformat(days[0])
     for day in days:
         me = BodySystem(profile, weight_on(weights, day))
         total = summarize(by_date.get(day, []))
         target = me.daily_target(total["burn"])
-        balance, result, _ = me.judge(total, lift_days(records, day), day < date.today().isoformat())
+        cheat = day in cheat_days
+        balance, result, _ = me.judge(total, lift_days(records, day), day < date.today().isoformat(), cheat)
+        if cheat:
+            result = f"{CHEAT_LABEL}：{result}"
         daily.append(
             [(date.fromisoformat(day) - first).days + 1, day, weights.get(day, "")]
             + [round(total[k], 1) for k in ("kcal", "protein", "fat", "carbs", "burn")]
@@ -814,7 +868,8 @@ def export_excel(profile: dict, records: list, weights: dict):
 
 # ---------- 主程式 ----------
 MENU = {"1": "記飲食", "2": "記運動", "3": "記體重", "4": "看某天摘要", "5": "刪除錯誤記錄",
-        "6": "身體知識", "7": "匯出 Excel", "8": "修改個人資料", "9": "清空記錄", "10": "教練目標", "0": "離開"}
+        "6": "身體知識", "7": "匯出 Excel", "8": "修改個人資料", "9": "清空記錄", "10": "教練目標",
+        "11": "作弊日", "0": "離開"}
 
 
 def show_header(profile: dict, weights: dict):
@@ -835,7 +890,7 @@ def show_header(profile: dict, weights: dict):
               f"需減脂 {me.fat_to_lose:.1f}kg，{days}")
 
 
-def run_dated(choice: str, profile: dict, records: list, weights: dict):
+def run_dated(choice: str, profile: dict, records: list, weights: dict, cheat_days: set):
     """需要選日期的功能。在第一題返回會回到日期，日期再返回則回主選單。"""
     print("(任何欄位輸入 - 可返回上一步)")
     while True:
@@ -853,9 +908,11 @@ def run_dated(choice: str, profile: dict, records: list, weights: dict):
                 add_weight(weights, day)
             elif choice == "5":
                 delete_entries(records, day)
+            elif choice == "11":
+                toggle_cheat_day(cheat_days, day)
         except Back:
             continue
-        show_summary(profile, records, weights, day)
+        show_summary(profile, records, weights, day, cheat_days)
         return
 
 
@@ -863,26 +920,27 @@ def main():
     profile = load_profile()
     records = load_records()
     weights = load_json(WEIGHT_FILE, {})
+    cheat_days = load_cheat_days()
     show_header(profile, weights)
     today = date.today().isoformat()
     if any(r["date"] < today for r in records):
-        show_summary(profile, records, weights, max(r["date"] for r in records if r["date"] < today))
+        show_summary(profile, records, weights, max(r["date"] for r in records if r["date"] < today), cheat_days)
 
     while True:
         print("\n" + "  ".join(f"{k}.{v}" for k, v in MENU.items()))
         choice = input("請選擇: ").strip()
         if choice == "0":
             return
-        if choice in ("1", "2", "3", "4", "5"):
-            run_dated(choice, profile, records, weights)
+        if choice in ("1", "2", "3", "4", "5", "11"):
+            run_dated(choice, profile, records, weights, cheat_days)
         elif choice == "6":
             show_knowledge()
         elif choice == "7":
-            if not records and not weights:
+            if not records and not weights and not cheat_days:
                 print("還沒有任何記錄")
                 continue
             try:
-                export_excel(profile, records, weights)
+                export_excel(profile, records, weights, cheat_days)
                 print(f"已寫入 {EXCEL_FILE}")
             except PermissionError:
                 print("寫入失敗：請先關閉 Excel 檔案再匯出一次")
@@ -906,6 +964,7 @@ def main():
                 finally:  # 即使中途失敗，記憶體也要和檔案一致
                     records = load_records()
                     weights = load_json(WEIGHT_FILE, {})
+                    cheat_days = load_cheat_days()
         else:
             print("  請輸入選項編號")
 

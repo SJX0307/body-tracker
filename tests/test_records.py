@@ -25,7 +25,7 @@ class TempFilesTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.dir = Path(folder.name)
-        for name in ("PROFILE_FILE", "RECORD_FILE", "WEIGHT_FILE", "EXCEL_FILE"):
+        for name in ("PROFILE_FILE", "RECORD_FILE", "WEIGHT_FILE", "CHEAT_FILE", "EXCEL_FILE"):
             patcher = mock.patch.object(bs, name, self.dir / getattr(bs, name).name)
             patcher.start()
             self.addCleanup(patcher.stop)
