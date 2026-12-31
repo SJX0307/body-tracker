@@ -1,7 +1,11 @@
 # 個人資料與記錄，不可上傳
-body_profile.json
-body_records.*
-body_weights.*
+# 前後的 * 用來涵蓋副本，例如「body_records (1).json」「body_profile - 複製.json」
+*body_*.json*
+*body_profile*
+*body_records*
+*body_weights*
+# 程式檔不忽略
+!*.py
 *backup*
 *.tmp
 
