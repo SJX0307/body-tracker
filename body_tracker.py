@@ -262,6 +262,10 @@ def backup_and_clear():
     for path in (RECORD_FILE, WEIGHT_FILE, EXCEL_FILE):
         if path.exists():
             backup = path.with_name(f"{path.stem}_backup_{stamp}{path.suffix}")
+            number = 2
+            while backup.exists():  # 電腦時鐘不夠細時檔名可能相同，加編號避免蓋掉舊備份
+                backup = path.with_name(f"{path.stem}_backup_{stamp}_{number}{path.suffix}")
+                number += 1
             path.rename(backup)
             print(f"舊記錄已備份為 {backup.name}")
 

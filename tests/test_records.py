@@ -3,6 +3,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -87,6 +88,16 @@ class BackupAndClearTest(TempFilesTest):
         self.run_inputs(bs.backup_and_clear)
         kcals = {self.read_json(p)[0]["kcal"] for p in self.backups("body_records_backup_*.json")}
         self.assertEqual(kcals, {500.0, 700.0})
+
+    def test_clears_at_same_instant_keep_every_backup(self):
+        # Windows 的時鐘較粗，連續清空可能拿到完全相同的時間
+        with mock.patch.object(bs, "datetime") as fake_datetime:
+            fake_datetime.now.return_value = datetime(2026, 1, 2, 12, 0, 0)
+            for kcal in (500.0, 600.0, 700.0):
+                bs.save_json(bs.RECORD_FILE, [entry(DAY, kcal)])
+                self.run_inputs(bs.backup_and_clear)
+        kcals = [self.read_json(p)[0]["kcal"] for p in self.backups("body_records_backup_*.json")]
+        self.assertEqual(sorted(kcals), [500.0, 600.0, 700.0])
 
     def test_menu_clear_does_not_bring_old_data_back(self):
         # 清空後立刻記一筆體重，新檔案只能有新資料
