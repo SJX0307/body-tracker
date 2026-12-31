@@ -107,14 +107,59 @@ class BodySystem:
                          "請問教練是否要多吃")
         return notes
 
+    def advise(self, total: dict, cheat: bool = False) -> str:
+        """當天還沒結束時的飲食建議。只說目前的情況，不評斷吃太少或太多，也不建議用少吃或多運動補償"""
+        target = self.daily_target(total["burn"])
+        low = high = target["kcal"]
+        carbs_goal = target["carbs"]
+        if cheat:
+            advice = self.cheat_range(total["burn"])
+            (low, high), (_, carbs_goal) = advice["kcal"], advice["carbs"]
+        goal = "作弊日建議範圍" if cheat else "目標"
+        kcal_left = round(high - total["kcal"])
+        until_low = round(low - total["kcal"])
+        protein, fat = (max(round(target[key] - total[key]), 0) for key in ("protein", "fat"))
+
+        amount = f"{until_low}-{kcal_left}" if 0 < until_low < kcal_left else f"{max(kcal_left, 0)}"
+        if not total["kcal"]:
+            return f"還沒記飲食。今天可吃約 {amount} kcal，每餐先安排蛋白質（全天目標 {target['protein']:.0f}g）"
+
+        short = [f"{name}（還差 {left}g）" for name, left in (("蛋白質", protein), ("脂肪", fat)) if left]
+        if kcal_left < -BALANCE_MARGIN:
+            food = f"，優先補{'和'.join(short)}" if short else ""
+            return (f"目前比{goal}多約 {-kcal_left} kcal，供參考。餓了還是可以吃{food}；"
+                    "不用刻意少吃或多運動來補償")
+        if kcal_left <= BALANCE_MARGIN:
+            left = f"，還可吃約 {kcal_left} kcal" if kcal_left > 0 else ""
+            text = f"目前熱量已接近{'作弊日建議上限' if cheat else goal}{left}。"
+            if high < MIN_ENERGY_AVAILABILITY * self.lean_mass + total["burn"] - 0.5:  # 只有教練目標會偏低
+                text += "但這個目標扣掉運動後偏低，餓或疲倦就再吃一點，並請問教練。"
+            return text + (f"若還會再吃，優先補{'和'.join(short)}" if short else "蛋白質和脂肪已達標，照平常吃就好")
+
+        text = f"目前還可吃約 {amount} kcal。"
+        # 碳水額度不超過剩下的熱量 (先扣掉要補的蛋白質和脂肪)
+        carbs = round(min(carbs_goal - total["carbs"], (kcal_left - protein * 4 - fat * 9) / 4))
+        if short:
+            text += f"接下來優先補{'和'.join(short)}"
+            if protein * 4 + fat * 9 > kcal_left:
+                text += "；剩下的熱量不夠全部補滿，能補多少算多少"
+        else:
+            text += "蛋白質和脂肪已達標，" + (f"接下來可以選碳水（約 {carbs}g）" if carbs > 0 else "接下來照平常均衡吃就好")
+        if short and carbs > 0:
+            if total["burn"] and total["carbs"] < self.low_carbs_g:
+                text += f"；今天有運動，也留一些碳水（最多約 {carbs}g）"
+            elif cheat:
+                text += f"；其餘以碳水為主（最多約 {carbs}g）"
+        return text
+
     def judge(self, total: dict, lift_days: int, finished: bool, cheat: bool = False) -> tuple:
-        """回傳 (能量平衡, 判定, 提醒清單)。finished=False 代表這一天還沒結束。
-        cheat=True (作弊日) 只是不判定吃太多，吃太少等提醒照常"""
+        """回傳 (能量平衡, 判定, 提醒清單)。finished=False 代表這一天還沒結束，
+        判定改為依目前的記錄給建議。        cheat=True (作弊日) 只是不判定吃太多，吃太少等提醒照常"""
         balance = total["kcal"] - (self.tdee + total["burn"])
+        if not finished:
+            return balance, f"進行中，{self.advise(total, cheat)}", []
         if not total["kcal"]:
             return balance, "未記錄飲食", []
-        if not finished:
-            return balance, "進行中（今天結束後再判定）", []
 
         warnings = []
         availability = (total["kcal"] - total["burn"]) / self.lean_mass
@@ -628,7 +673,7 @@ def show_summary(profile: dict, records: list, weights: dict, day: str, cheat_da
         print("作弊日：照常記錄，不判定吃太多。其他天照原本的目標，不用刻意少吃或多運動來補償")
         print(f"作弊日建議範圍：熱量 {low:.0f}-{high:.0f} kcal，蛋白質 {advice['protein']:.0f}g 以上，"
               f"脂肪約 {advice['fat']:.0f}g，碳水 {carbs_low:.0f}-{carbs_high:.0f}g (知識庫：作弊日怎麼吃)")
-        if total["kcal"] > high + BALANCE_MARGIN:
+        if finished and total["kcal"] > high + BALANCE_MARGIN:  # 當天還沒結束時由判定說明
             print(f"比建議範圍多 {total['kcal'] - high:.0f} kcal，供參考；接下來照平常的目標吃就好")
     print(f"運動：{total['exercise'] or '無'}")
     print(f"運動消耗 {total['burn']:.0f} kcal，總消耗 {me.tdee + total['burn']:.0f} kcal")
@@ -848,7 +893,10 @@ def export_excel(profile: dict, records: list, weights: dict, cheat_days=()):
         total = summarize(by_date.get(day, []))
         target = me.daily_target(total["burn"])
         cheat = day in cheat_days
-        balance, result, _ = me.judge(total, lift_days(records, day), day < date.today().isoformat(), cheat)
+        finished = day < date.today().isoformat()
+        balance, result, _ = me.judge(total, lift_days(records, day), finished, cheat)
+        if not finished:  # 建議較長，一句一行，避免欄位太寬
+            result = re.sub(r"([。；])(?=.)", r"\1\n", result)
         if cheat:
             result = f"{CHEAT_LABEL}：{result}"
         daily.append(
