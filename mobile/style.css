@@ -1,0 +1,53 @@
+:root { --bg:#f4f6f8; --card:#fff; --ink:#1f2933; --muted:#5b6773; --line:#dde3e9; --accent:#2f6f5e; --on-accent:#fff; --warn:#a4510b; --bad:#a12a2a; color-scheme:light dark; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#14181c; --card:#1d2329; --ink:#e6eaee; --muted:#9aa6b2; --line:#323a43; --accent:#5fb89e; --on-accent:#10201b; --warn:#e3a35b; --bad:#ee8080; }
+}
+* { box-sizing:border-box; }
+html { -webkit-text-size-adjust:100%; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.6 system-ui, "PingFang TC", "Microsoft JhengHei", sans-serif; }
+main { max-width:640px; margin:0 auto; padding:calc(12px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) calc(84px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left)); }
+h1 { font-size:1.25rem; margin:0 4px; }
+h2 { font-size:1.05rem; margin:0 0 8px; }
+p { margin:8px 0; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; margin:10px 0; }
+.muted { color:var(--muted); font-size:.9rem; }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; font-size:.95rem; margin:8px 0 0; }
+/* 輸入欄至少 16px，否則 iPhone 點下去會自動放大整個畫面；按鈕至少 44px 高才好按 */
+button, input, select { font:inherit; font-size:16px; color:inherit; border:1px solid var(--line); border-radius:10px; background:var(--card); padding:8px 12px; min-height:44px; }
+button { cursor:pointer; touch-action:manipulation; }
+button.primary, [aria-pressed="true"] { background:var(--accent); border-color:var(--accent); color:var(--on-accent); }
+button.wide { width:100%; }
+button.danger { color:var(--bad); }
+input, select { width:100%; min-width:0; }
+input[type="date"] { -webkit-appearance:none; appearance:none; text-align:center; padding-inline:4px; }
+input[type="checkbox"] { width:22px; height:22px; min-height:0; accent-color:var(--accent); }
+label { display:block; font-size:.9rem; color:var(--muted); }
+.grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:12px; align-items:end; }
+.row { display:flex; gap:8px; align-items:center; }
+.row > * { flex:1; }
+.row > .fit { flex:none; }
+.check { display:flex; align-items:center; gap:8px; min-height:44px; color:var(--ink); font-size:1rem; }
+.kinds { margin-bottom:12px; }
+.bar { height:10px; background:var(--line); border-radius:6px; overflow:hidden; }
+.bar i { display:block; height:100%; background:var(--accent); }
+.meter { margin:10px 0; }
+.meter div:first-child { display:flex; justify-content:space-between; gap:8px; }
+.warn { color:var(--warn); }
+ul { padding-left:1.2em; margin:8px 0; }
+li { margin:6px 0; }
+#entries { list-style:none; padding:0; }
+#entries li { display:flex; justify-content:space-between; align-items:center; gap:10px; border-top:1px solid var(--line); padding-top:6px; }
+#entries li:first-child { border-top:0; }
+#entries button { flex:none; }
+summary { cursor:pointer; min-height:44px; display:list-item; line-height:44px; }
+#topics .card { padding-block:4px; }
+#message { white-space:pre-wrap; position:sticky; top:calc(8px + env(safe-area-inset-top)); z-index:2; border:2px solid var(--accent); box-shadow:0 4px 16px #0003; }
+#message.error { border-color:var(--bad); color:var(--bad); }
+.notice { border-color:var(--warn); }
+table { width:100%; border-collapse:collapse; font-size:.9rem; }
+th, td { text-align:left; vertical-align:top; padding:6px 6px 6px 0; border-top:1px solid var(--line); }
+th:nth-child(2), td:nth-child(2) { min-width:3.5em; }
+#tabs { position:fixed; inset:auto 0 0 0; z-index:3; display:flex; justify-content:center; background:var(--card); border-top:1px solid var(--line); padding:4px calc(4px + env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) calc(4px + env(safe-area-inset-left)); }
+#tabs button { flex:1; max-width:110px; border:0; background:none; padding:4px 0; font-size:.8rem; min-height:48px; color:var(--muted); }
+#tabs button[aria-current="page"] { color:var(--accent); font-weight:700; box-shadow:inset 0 3px var(--accent); border-radius:0; }
+[hidden] { display:none !important; }

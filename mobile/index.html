@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<!-- 只准載入同一個網站的檔案，也不准送出表單，所以記錄不會傳到別的地方 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="format-detection" content="telephone=no">
+<meta name="apple-mobile-web-app-title" content="身體記錄">
+<title>身體記錄系統</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1>身體記錄系統</h1>
+  <div class="card notice" id="update" hidden>
+    <p>有新版本，記錄會保留。</p>
+    <button type="button" class="primary wide" id="updateNow">更新</button>
+  </div>
+  <div class="card notice" id="install" hidden>
+    <h2>先加入主畫面，再開始記</h2>
+    <ol>
+      <li>用 Safari 開啟這個網頁</li>
+      <li>按分享鈕，選「加入主畫面」；有「以網頁 App 開啟」的話保持打開</li>
+      <li>之後都從主畫面的圖示開啟</li>
+    </ol>
+    <p class="muted">Safari 和主畫面的記錄是分開的。留在 Safari 裡，太久沒用可能會被 iPhone 自動清掉。</p>
+    <p class="muted" id="installMove" hidden>這裡已經有記錄了：先到「備份」匯出，再到主畫面版匯入。</p>
+  </div>
+  <div class="card notice" id="remind" hidden>
+    <p id="remindText"></p>
+    <button type="button" class="wide" id="remindGo">去備份</button>
+  </div>
+  <div class="card" id="message" role="status" hidden></div>
+
+  <section data-tab="today">
+    <div class="card">
+      <div class="row">
+        <button type="button" class="fit" id="prev" aria-label="前一天">‹</button>
+        <input type="date" id="date" min="2000-01-01" aria-label="日期">
+        <button type="button" class="fit" id="next" aria-label="後一天">›</button>
+        <button type="button" class="fit" id="goToday">今天</button>
+      </div>
+      <label class="check"><input type="checkbox" id="cheat"> 作弊日</label>
+    </div>
+    <div class="card">
+      <h2>摘要</h2>
+      <div id="meters"></div>
+      <p id="verdict"></p>
+      <ul class="warn" id="warnings"></ul>
+      <details id="detailsBox"><summary>完整說明</summary><pre id="detail"></pre></details>
+    </div>
+    <div class="card" id="logForms">
+      <div class="row kinds" id="kinds">
+        <button type="button" data-form="food">飲食</button>
+        <button type="button" data-form="exercise">運動</button>
+        <button type="button" data-form="weight">體重</button>
+      </div>
+      <form id="food">
+        <p class="muted">只填這次吃的量。熱量留空會由三大營養素換算。</p>
+        <div class="grid">
+          <label>熱量 kcal<input name="kcal" type="number" inputmode="decimal" step="any" min="0"></label>
+          <label>蛋白質 g<input name="protein" type="number" inputmode="decimal" step="any" min="0"></label>
+          <label>脂肪 g<input name="fat" type="number" inputmode="decimal" step="any" min="0"></label>
+          <label>碳水 g<input name="carbs" type="number" inputmode="decimal" step="any" min="0"></label>
+        </div>
+        <button class="primary wide">記下飲食</button>
+      </form>
+      <form id="exercise" hidden>
+        <p class="muted">只填還沒記過的。重訓沒練的留「沒練」。</p>
+        <div class="grid">
+          <label>有氧分鐘數<input name="minutes" type="number" inputmode="decimal" step="any" min="0" max="600"></label>
+          <label>有氧類型<select name="cardio" id="cardio"></select></label>
+        </div>
+        <div class="grid" id="lifting"></div>
+        <button class="primary wide">記下運動</button>
+      </form>
+      <form id="weight" hidden>
+        <p class="muted">建議早上起床、如廁後、進食前量。同一天再記一次會覆蓋。</p>
+        <div class="grid">
+          <label>體重 kg<input name="weight" type="number" inputmode="decimal" step="any" min="30" max="250" required></label>
+          <button class="primary">記下體重</button>
+        </div>
+      </form>
+    </div>
+    <div class="card">
+      <h2>這一天的記錄</h2>
+      <ul id="entries"></ul>
+    </div>
+    <div class="card">
+      <h2>目前狀態與目標進度</h2>
+      <pre class="muted" id="header"></pre>
+    </div>
+  </section>
+
+  <section data-tab="profile" hidden>
+    <form class="card" id="profile">
+      <h2>個人資料</h2>
+      <p class="muted">只存在這支手機裡，不會上傳。</p>
+      <div class="grid">
+        <label>性別<select name="sex"><option>男</option><option>女</option></select></label>
+        <label>年齡<input name="age" type="number" inputmode="decimal" step="any" required></label>
+        <label>身高 cm<input name="height_cm" type="number" inputmode="decimal" step="any" required></label>
+        <label>體重 kg<input name="weight_kg" type="number" inputmode="decimal" step="any" required></label>
+        <label>目前體脂率 %<input name="body_fat" type="number" inputmode="decimal" step="any" required></label>
+        <label>日常活動量 (不含運動)<select name="activity" id="activity"></select></label>
+        <label class="noGoal">目標體脂率 %<input name="target_body_fat" type="number" inputmode="decimal" step="any"></label>
+        <label class="noGoal">每日赤字 kcal (建議 200-500)<input name="deficit" type="number" inputmode="decimal" step="any"></label>
+      </div>
+      <button class="primary wide">儲存</button>
+    </form>
+  </section>
+
+  <section data-tab="goal" hidden>
+    <form class="card" id="goal">
+      <h2>目標設定</h2>
+      <p class="muted">只要填一個目標，其他由程式推算。先按「推算」，確認後再儲存。</p>
+      <div class="grid">
+        <label>目標方向<select name="direction">
+          <option value="lose">減脂</option><option value="maintain">維持</option><option value="gain">增肌</option></select></label>
+        <label>要填哪一個<select name="metric">
+          <option value="weight">目標體重</option><option value="body_fat">目標體脂率</option><option value="lean">目標肌肉量</option></select></label>
+        <label id="kindBox">報告上的哪一種<select name="kind" id="kind"></select></label>
+        <label id="muscleBox">目前的數字 kg (同一台機器)<input name="muscle_now" type="number" inputmode="decimal" step="any"></label>
+        <label>目標數字<input name="value" type="number" inputmode="decimal" step="any" required></label>
+        <label id="shapeBox">體態類型<select name="shape" id="shape"></select></label>
+      </div>
+      <button class="primary wide">推算</button>
+      <div id="previewBox" hidden>
+        <hr>
+        <p class="muted" id="reason"></p>
+        <div class="grid">
+          <label>目標體重 kg<input name="weight_kg" type="number" inputmode="decimal" step="any"></label>
+          <label>目標體脂率 %<input name="body_fat" type="number" inputmode="decimal" step="any"></label>
+          <label id="paceBox"><span id="paceLabel"></span><input name="pace" type="number" inputmode="decimal" step="any"></label>
+        </div>
+        <p id="description"></p>
+        <p id="daily"></p>
+        <ul class="warn" id="goalNotes"></ul>
+        <div class="row">
+          <button type="button" id="recalc">用上面的數字重算</button>
+          <button type="button" class="primary" id="saveGoal">儲存目標</button>
+        </div>
+      </div>
+    </form>
+  </section>
+
+  <section data-tab="coach" hidden>
+    <form class="card" id="coach">
+      <h2>教練目標 (選填)</h2>
+      <p class="muted">填入教練給的每日數字，會取代公式算出的目標。運動日不會自動增加。</p>
+      <div class="grid">
+        <label>熱量 kcal<input name="kcal" type="number" inputmode="decimal" step="any" required></label>
+        <label>蛋白質 g<input name="protein" type="number" inputmode="decimal" step="any" required></label>
+        <label>脂肪 g<input name="fat" type="number" inputmode="decimal" step="any" required></label>
+        <label>碳水 g<input name="carbs" type="number" inputmode="decimal" step="any" required></label>
+      </div>
+      <button class="primary wide">儲存</button>
+      <p><button type="button" class="wide" id="clearCoach">清除，改回公式計算</button></p>
+    </form>
+  </section>
+
+  <section data-tab="knowledge" hidden><div id="topics"></div></section>
+
+  <section data-tab="data" hidden>
+    <div class="card">
+      <h2>匯出備份</h2>
+      <p class="muted" id="backupState"></p>
+      <button type="button" class="primary wide" id="export">匯出備份</button>
+      <p class="muted">選「儲存到檔案」，建議放 iCloud 雲碟，手機遺失時還找得回來。建議每週一次，換手機或刪除主畫面圖示前也要先備份。備份有你的個人資料，不要傳給別人或上傳到 GitHub。</p>
+      <details><summary>想要 Excel 報表</summary>
+        <p>手機版目前不能直接匯出 Excel。把備份的 ZIP 傳到電腦解壓縮，將裡面的 body_*.json 放進電腦版資料夾，再用電腦版匯出。電腦版原本的同名檔案會被取代，請先另外備份。</p>
+      </details>
+    </div>
+    <div class="card">
+      <h2>匯入</h2>
+      <p class="muted">選手機版的備份 ZIP，或電腦版的 body_*.json (可以一次選多個)。會先檢查並讓你確認。</p>
+      <label>選擇檔案<input type="file" id="importFile" multiple></label>
+      <div id="importBox" hidden>
+        <table><thead><tr><th>資料</th><th>現在</th><th>匯入後</th></tr></thead><tbody id="importRows"></tbody></table>
+        <p id="importNote"></p>
+        <div class="row">
+          <button type="button" id="importCancel">取消</button>
+          <button type="button" class="primary" id="importGo">確定匯入</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>清空記錄</h2>
+      <p class="muted">清掉飲食、運動、體重和作弊日，個人資料保留。</p>
+      <button type="button" class="danger wide" id="clear">清空記錄</button>
+      <div id="undoBox" hidden>
+        <p class="muted">手機會保留最近一次清空或匯入前的資料。</p>
+        <button type="button" class="wide" id="undo">還原到清空或匯入之前</button>
+      </div>
+    </div>
+    <p class="muted">所有數值都是公式估算，不是醫療建議。未成年、懷孕或哺乳中、有飲食失調病史或慢性病的人，請先詢問醫師或營養師。</p>
+  </section>
+</main>
+<nav id="tabs" aria-label="分頁"></nav>
+<noscript>這個網頁需要開啟 JavaScript 才能使用。</noscript>
+<script src="core.js"></script>
+<script src="transfer.js"></script>
+<script src="store.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
