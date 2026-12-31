@@ -1,4 +1,4 @@
-"""每日飲食 / 運動 / 體重記錄與減脂計算"""
+"""每日飲食 / 運動 / 體重記錄，以及減脂、維持、增肌的目標計算"""
 import json
 import re
 import traceback
@@ -24,6 +24,8 @@ DEFAULT_PROFILE = {
     "deficit": 300.0,                            # 目標每日熱量赤字 (kcal)
 }
 # 個人資料另可有選填的 "coach_target": {kcal, protein, fat, carbs}，沒有就用公式計算
+# 以及選填的 "goal" (目標設定)，沒有就照原本的方式計算減脂:
+#   {direction, shape, weight_kg, body_fat, surplus, muscle_kind, muscle_ratio}
 
 # 營養項目: (欄位, 名稱, 單位)
 NUTRIENTS = (("kcal", "熱量", "kcal"), ("protein", "蛋白質", "g"), ("fat", "脂肪", "g"), ("carbs", "碳水", "g"))
@@ -44,6 +46,21 @@ BALANCE_MARGIN = 100           # 估算誤差內視為持平
 MIN_LIFT_DAYS = 2              # 7 天內建議的重訓天數
 CHEAT_GAP_DAYS = 7             # 兩個作弊日建議至少相隔幾天 (依據見 docs/knowledge.md)
 
+# 目標設定 (依據見 docs/knowledge.md「增肌與體態目標」)
+LOSE, MAINTAIN, GAIN = "lose", "maintain", "gain"
+DIRECTIONS = {LOSE: "減脂", MAINTAIN: "維持", GAIN: "增肌"}
+# 體態類型: 名稱, {性別: (體脂率 %, 除脂體重 kg / 身高 m 平方)}。體脂率參考 ACE 分級，其餘為推算
+SHAPES = {
+    "1": ("線條清楚", {"男": (12, 18), "女": (20, 15)}),
+    "2": ("結實均衡", {"男": (16, 19), "女": (23, 16)}),
+    "3": ("力量厚實", {"男": (20, 19.5), "女": (27, 17)}),
+}
+SURPLUS_SHARE, MAX_SURPLUS_SHARE = 0.10, 0.20  # 增肌的熱量盈餘占總消耗：預設值、建議上限
+GAIN_RATE = (0.25, 0.5)        # 增肌時每週增加體重的百分比
+FIRST_LEAN_GAIN = 1.5          # 訓練研究中除脂體重平均約增加的公斤數，當作第一階段
+SKELETAL_RATIO = {"男": 0.48, "女": 0.45}      # 骨骼肌重 / 除脂體重 (MRI 與 DXA)，各機器不同
+MUSCLE_KINDS = {"1": "骨骼肌重", "2": "肌肉量", "3": "除脂體重"}
+
 
 class BodySystem:
     """依個人資料與某一天的體重做計算"""
@@ -54,7 +71,11 @@ class BodySystem:
         self.bmr = 370 + 21.6 * self.lean_mass              # Katch-McArdle (用體脂算)
         self.tdee = self.bmr * profile["activity"]          # 不含運動
         self.coach = profile.get("coach_target")            # 教練目標，沒設定是 None
-        self.deficit = self.tdee - self.coach["kcal"] if self.coach else profile["deficit"]
+        self.goal = profile.get("goal")                     # 目標設定，沒設定是 None (照原本的減脂計算)
+        self.direction = self.goal["direction"] if self.goal else LOSE
+        # 每日赤字；維持是 0，增肌是負數 (盈餘)
+        planned = {LOSE: profile["deficit"], MAINTAIN: 0, GAIN: -(self.goal or {}).get("surplus", 0)}
+        self.deficit = self.tdee - self.coach["kcal"] if self.coach else planned[self.direction]
         self.bmi = self.weight / (profile["height_cm"] / 100) ** 2
         self.target_protein_g = round(self.weight * PROTEIN_PER_KG)
         self.min_fat_g = round(self.weight * FAT_PER_KG)
@@ -66,6 +87,10 @@ class BodySystem:
         # 假設除脂體重不變，推算目標體重
         self.target_weight = self.lean_mass / (1 - profile["target_body_fat"] / 100)
         self.fat_to_lose = max(self.weight - self.target_weight, 0)
+        if self.goal:
+            self.target_weight = self.goal["weight_kg"]
+            target_fat = self.target_weight * self.goal["body_fat"] / 100
+            self.fat_to_lose = max(self.weight - self.lean_mass - target_fat, 0)
         # 教練目標不低於總消耗時沒有赤字，無法估算天數
         self.days_needed = self.fat_to_lose * 7700 / self.deficit if self.deficit > 0 else None
 
@@ -76,7 +101,7 @@ class BodySystem:
     def daily_target(self, exercise_burn: float) -> dict:
         if self.coach:  # 教練可能已把運動算進去，不自動加上運動消耗
             return {key: self.coach[key] for key, _, _ in NUTRIENTS}
-        # 熱量目標 = 總消耗 - 赤字，但不低於基礎代謝，也不低於能量可用性下限
+        # 熱量目標 = 總消耗 - 赤字 (增肌是加上盈餘)，但不低於基礎代謝，也不低於能量可用性下限
         kcal = max(self.tdee + exercise_burn - self.deficit, self.bmr,
                    MIN_ENERGY_AVAILABILITY * self.lean_mass + exercise_burn)
         protein, fat = self.target_protein_g, self.min_fat_g
@@ -85,7 +110,8 @@ class BodySystem:
 
     def cheat_range(self, exercise_burn: float) -> dict:
         """作弊日的建議範圍 {項目: (下限, 上限)}：從平常的目標到當天總消耗 (不增不減)，
-        多出來的熱量給碳水，蛋白質和脂肪照平常的目標"""
+        多出來的熱量給碳水，蛋白質和脂肪照平常的目標。
+        維持和增肌平常就吃到總消耗以上，不再加量，所以上下限相同"""
         target = self.daily_target(exercise_burn)
         low = max(target["kcal"], MIN_ENERGY_AVAILABILITY * self.lean_mass + exercise_burn)  # 不低於吃太少的界線
         high = max(self.tdee + exercise_burn, low)
@@ -93,7 +119,7 @@ class BodySystem:
         return {"kcal": (low, high), "carbs": carbs, "protein": target["protein"], "fat": target["fat"]}
 
     def coach_notes(self, exercise_burn: float) -> list:
-        """教練目標的熱量偏低時的安全提醒"""
+        """教練目標的熱量偏低，或和增肌方向不同時的提醒"""
         if not self.coach:
             return []
         kcal, notes = self.coach["kcal"], []
@@ -105,6 +131,9 @@ class BodySystem:
             when = "扣掉當天運動後，" if exercise_burn else "即使不運動，"
             notes.append(f"{when}吃滿教練目標仍低於「吃太少」的界線 (當天約需 {floor:.0f} kcal)，"
                          "請問教練是否要多吃")
+        elif self.direction == GAIN and kcal < self.tdee + exercise_burn:
+            notes.append(f"吃滿教練目標仍低於當天總消耗 (約 {self.tdee + exercise_burn:.0f} kcal)，"
+                         "和增肌方向不同，請和教練確認")
         return notes
 
     def advise(self, total: dict, cheat: bool = False) -> str:
@@ -122,7 +151,8 @@ class BodySystem:
 
         amount = f"{until_low}-{kcal_left}" if 0 < until_low < kcal_left else f"{max(kcal_left, 0)}"
         if not total["kcal"]:
-            return f"還沒記飲食。今天可吃約 {amount} kcal，每餐先安排蛋白質（全天目標 {target['protein']:.0f}g）"
+            verb = "增肌目標" if self.direction == GAIN else "可吃"
+            return f"還沒記飲食。今天{verb}約 {amount} kcal，每餐先安排蛋白質（全天目標 {target['protein']:.0f}g）"
 
         short = [f"{name}（還差 {left}g）" for name, left in (("蛋白質", protein), ("脂肪", fat)) if left]
         if kcal_left < -BALANCE_MARGIN:
@@ -136,7 +166,7 @@ class BodySystem:
                 text += "但這個目標扣掉運動後偏低，餓或疲倦就再吃一點，並請問教練。"
             return text + (f"若還會再吃，優先補{'和'.join(short)}" if short else "蛋白質和脂肪已達標，照平常吃就好")
 
-        text = f"目前還可吃約 {amount} kcal。"
+        text = f"目前{'離增肌目標還差' if self.direction == GAIN else '還可吃'}約 {amount} kcal。"
         # 碳水額度不超過剩下的熱量 (先扣掉要補的蛋白質和脂肪)
         carbs = round(min(carbs_goal - total["carbs"], (kcal_left - protein * 4 - fat * 9) / 4))
         if short:
@@ -154,7 +184,8 @@ class BodySystem:
 
     def judge(self, total: dict, lift_days: int, finished: bool, cheat: bool = False) -> tuple:
         """回傳 (能量平衡, 判定, 提醒清單)。finished=False 代表這一天還沒結束，
-        判定改為依目前的記錄給建議。        cheat=True (作弊日) 只是不判定吃太多，吃太少等提醒照常"""
+        判定改為依目前的記錄給建議。
+        cheat=True (作弊日) 只是不判定吃太多，吃太少等提醒照常"""
         balance = total["kcal"] - (self.tdee + total["burn"])
         if not finished:
             return balance, f"進行中，{self.advise(total, cheat)}", []
@@ -175,6 +206,10 @@ class BodySystem:
             warnings.append("若不是漏記，請多吃一點；長期如此會影響荷爾蒙、骨骼與恢復（知識庫：吃太少的風險）")
         elif balance < -EXTREME_DEFICIT:
             result = "赤字過大（容易掉肌肉、疲勞）"
+        elif self.direction == GAIN:
+            result = self.judge_gain(total, balance, missing, cheat)
+        elif self.direction == MAINTAIN:
+            result = self.judge_maintain(balance, missing, cheat)
         elif balance < -BALANCE_MARGIN:
             result = ("減脂條件良好（有赤字、蛋白質與重訓到位）" if not missing
                       else f"有赤字，但保肌條件不足：{'、'.join(missing)}")
@@ -191,6 +226,30 @@ class BodySystem:
         if total["burn"] and total["carbs"] < self.low_carbs_g:
             warnings.append("運動日碳水偏低，訓練表現與肝醣恢復可能較差")
         return balance, result, warnings
+
+    def judge_gain(self, total: dict, balance: float, missing: list, cheat: bool) -> str:
+        expenditure = self.tdee + total["burn"]
+        planned = self.daily_target(total["burn"])["kcal"] - expenditure  # 目標盈餘
+        short = f"；另外{'、'.join(missing)}" if missing else ""
+        if balance < -BALANCE_MARGIN:
+            return f"熱量低於總消耗，增肌會比較慢，可以多吃一點{short}"
+        if balance <= max(min(planned - BALANCE_MARGIN, BALANCE_MARGIN), 0):
+            return f"熱量約略持平，離增肌的盈餘還差一點{short}"
+        if balance > max(expenditure * MAX_SURPLUS_SHARE, planned) + BALANCE_MARGIN:
+            return ("熱量盈餘，不判定為吃太多" if cheat
+                    else f"有熱量盈餘，比建議範圍多，供參考；長期如此可能多增加脂肪{short}")
+        return (f"有熱量盈餘，但增肌條件不足：{'、'.join(missing)}" if missing
+                else "增肌條件良好（有盈餘、蛋白質與重訓到位）")
+
+    @staticmethod
+    def judge_maintain(balance: float, missing: list, cheat: bool) -> str:
+        short = f"；另外{'、'.join(missing)}" if missing else ""
+        if abs(balance) <= BALANCE_MARGIN:
+            return f"熱量約略持平，符合維持目標{short}"
+        if balance > 0 and cheat:
+            return "熱量盈餘，不判定為吃太多"
+        side = "高" if balance > 0 else "低"
+        return f"熱量比維持量{side}；單日沒關係，看 7 日平均體重再決定要不要調整{short}"
 
 
 # ---------- 輸入工具 ----------
@@ -334,7 +393,9 @@ def backup_and_clear():
 
 
 # ---------- 個人資料 ----------
-def edit_profile(old: dict) -> dict:
+def edit_profile(old: dict, first: bool = False) -> dict:
+    """修改個人資料。first=True (第一次使用) 時接著要設定目標，所以先不存檔"""
+    has_goal = first or bool(old.get("goal"))  # 目標體脂和赤字改由目標設定處理
     print("\n--- 個人資料 (Enter 沿用目前的值，- 返回上一步) ---")
     if old.get("coach_target"):
         print("目前使用教練目標，這裡的每日熱量赤字不會影響目標；要改教練目標請用選單 10")
@@ -366,9 +427,22 @@ def edit_profile(old: dict) -> dict:
         number("每日熱量赤字 kcal (建議 200-500)", "deficit", 50, 750),
         (None, confirm_save),
     ]
+    if has_goal:
+        steps = [step for step in steps if step[0] not in ("target_body_fat", "deficit")]
+    if first:
+        steps.pop()  # 設定完目標才一起確認儲存
     answers = wizard(lambda done: steps[len(done)][1] if len(done) < len(steps) else None)
     p = {**old, **{key: value for (key, _), value in zip(steps, answers) if key}}
 
+    if first:  # 提醒由目標設定一起顯示
+        return p
+    if has_goal:
+        for note in goal_notes(p, p["goal"], p["weight_kg"]):
+            print(f"！{note}")
+        if any(p[key] != old[key] for key in ("sex", "height_cm", "weight_kg", "body_fat")):
+            print("目標數字不會自動跟著改；需要的話，請用選單 12 重新設定")
+        save_json(PROFILE_FILE, p)
+        return p
     if p["age"] < 18:
         print("！未滿 18 歲仍在發育，不建議自行減脂，請先詢問醫師或營養師")
     if p["weight_kg"] / (p["height_cm"] / 100) ** 2 < 18.5:
@@ -376,11 +450,219 @@ def edit_profile(old: dict) -> dict:
     if p["target_body_fat"] < (18 if p["sex"] == "女" else 8):
         print("！目標體脂偏低，可能影響健康，建議調高")
     if p["target_body_fat"] >= p["body_fat"]:
-        print("！目標體脂沒有低於目前體脂，本工具的熱量目標是為減脂設計的")
+        print("！目標體脂沒有低於目前體脂，目前的熱量目標是為減脂設計的；要維持或增肌請用選單 12")
     save_json(PROFILE_FILE, p)
     return p
 
 
+# ---------- 目標設定 ----------
+def estimate_goal(profile: dict, weight: float, direction: str, metric: str, value: float,
+                  shape: Optional[str] = None) -> tuple:
+    """由一個目標 (weight / body_fat / lean) 推算其餘數值，回傳 (目標體重, 目標體脂率, 說明)"""
+    lean_now = weight * (1 - profile["body_fat"] / 100)
+    if metric == "body_fat":
+        if direction == LOSE:
+            return lean_now / (1 - value / 100), value, "假設減脂時除脂體重維持不變"
+        if direction == MAINTAIN:
+            return weight, value, "假設體重維持不變，只改變體脂率"
+        wanted = SHAPES[shape][1][profile["sex"]][1] * (profile["height_cm"] / 100) ** 2
+        if wanted < lean_now + FIRST_LEAN_GAIN:
+            return ((lean_now + FIRST_LEAN_GAIN) / (1 - value / 100), value,
+                    f"你的除脂體重已達到或接近這個體態的參考值，先以增加 {FIRST_LEAN_GAIN:g}kg 當第一階段")
+        return wanted / (1 - value / 100), value, "除脂體重依體態類型和身高推算"
+    body_fat = SHAPES[shape][1][profile["sex"]][0]
+    target = value if metric == "weight" else value / (1 - body_fat / 100)
+    return target, body_fat, "體脂率依體態類型推算"
+
+
+def goal_notes(profile: dict, goal: dict, weight: float) -> list:
+    """目標不合理或可能影響健康時的提醒"""
+    notes, direction, woman = [], goal["direction"], profile["sex"] == "女"
+    height2 = (profile["height_cm"] / 100) ** 2
+    target, body_fat = goal["weight_kg"], goal["body_fat"]
+    lean_now, lean = weight * (1 - profile["body_fat"] / 100), target * (1 - body_fat / 100)
+    fat_now, fat = weight - lean_now, target - lean
+    tdee = BodySystem(profile, weight).tdee
+
+    if profile["age"] < 18:
+        notes.append("未滿 18 歲仍在發育，不建議自行設定體重或體脂目標，請先詢問醫師或營養師")
+    if direction == LOSE and weight / height2 < 18.5:
+        notes.append("目前 BMI 低於 18.5 (過輕)，不建議再減重")
+    if target / height2 < 18.5:
+        notes.append(f"目標體重的 BMI 約 {target / height2:.1f}，低於 18.5 (過輕)，建議調高到 {18.5 * height2:.1f}kg 以上")
+    elif target / height2 >= 24:
+        notes.append(f"目標體重的 BMI 約 {target / height2:.1f}，高於一般成人建議的 24；"
+                     "BMI 不分肌肉和脂肪，請搭配體脂率和腰圍一起看")
+    if body_fat < (14 if woman else 6):
+        notes.append("目標體脂過低，可能危害健康，請調高，並先和醫師或營養師討論")
+    elif body_fat < (18 if woman else 8):
+        notes.append("目標體脂偏低，可能影響健康，建議調高")
+    elif body_fat >= (32 if woman else 25):
+        notes.append("目標體脂偏高，建議調低，或先和醫師或營養師討論")
+
+    if direction == GAIN and target <= weight:
+        notes.append("目標體重沒有高於目前體重，和增肌方向不同，請確認方向或數字")
+    if direction == LOSE and fat >= fat_now:
+        notes.append("這個目標不需要減少脂肪，和減脂方向不同，請確認方向或數字")
+    if lean < lean_now - 1:
+        notes.append(f"這個目標會少掉約 {lean_now - lean:.1f}kg 除脂體重 (包含肌肉)；"
+                     f"若要保留，體脂 {body_fat:g}% 時體重約 {lean_now / (1 - body_fat / 100):.1f}kg")
+    elif lean > lean_now + FIRST_LEAN_GAIN + 0.05:
+        notes.append(f"這個目標要增加約 {lean - lean_now:.1f}kg 除脂體重；訓練研究平均約增加 {FIRST_LEAN_GAIN:g}kg，"
+                     "可能需要很久，建議分階段")
+        if direction == LOSE:
+            notes.append("熱量赤字會影響肌肉增加，建議先減脂再增肌，或分開設定目標")
+    if direction == GAIN and fat < fat_now - 1:
+        notes.append(f"這個目標同時要減少約 {fat_now - fat:.1f}kg 脂肪，有熱量盈餘時不容易做到；"
+                     "可以先減脂再增肌，或調高目標體脂")
+
+    if direction == GAIN and goal["surplus"] > tdee * MAX_SURPLUS_SHARE:
+        notes.append(f"盈餘超過總消耗的 {MAX_SURPLUS_SHARE:.0%} (約 {tdee * MAX_SURPLUS_SHARE:.0f} kcal)，"
+                     "多出來的較可能變成脂肪，建議調低")
+    if direction == LOSE:
+        if profile["deficit"] > 500:
+            notes.append("每日赤字超過 500 kcal，較容易影響肌肉，建議調低")
+        if profile["deficit"] * 7 / 7700 > weight * 0.01:
+            notes.append("推算每週減重超過體重的 1%，速度過快，建議調低赤字")
+    return notes
+
+
+def describe_goal(profile: dict) -> str:
+    goal = profile["goal"]
+    lean = goal["weight_kg"] * (1 - goal["body_fat"] / 100)
+    text = f"體重 {goal['weight_kg']:.1f}kg / 體脂 {goal['body_fat']:.1f}% / 除脂體重約 {lean:.1f}kg"
+    if goal.get("muscle_ratio"):
+        return text + f" / {goal['muscle_kind']}約 {lean * goal['muscle_ratio']:.1f}kg (依你的報告比例估計)"
+    return text + f" / 骨骼肌重約 {lean * SKELETAL_RATIO[profile['sex']]:.1f}kg (粗估，和各機器的數字可能差很多)"
+
+
+def edit_goal(old: dict, weight: Optional[float] = None) -> dict:
+    """設定目標方向與目標數字，回傳新的個人資料"""
+    weight = weight or old["weight_kg"]
+    me = BodySystem({**old, "goal": None, "coach_target": None}, weight)
+    print("\n--- 目標設定 (- 返回上一步) ---")
+    if old.get("goal"):
+        print(f"目前：{DIRECTIONS[old['goal']['direction']]}，{describe_goal(old)}")
+    print(f"目前體重 {weight:g}kg，體脂 {old['body_fat']:g}%，除脂體重約 {me.lean_mass:.1f}kg")
+    if old.get("coach_target"):
+        print("目前使用教練目標：每日飲食目標仍以教練數字為準，這裡的方向用於判定、趨勢和預估時間")
+    metrics = {"1": "weight", "2": "body_fat", "3": "lean"}
+    default_surplus = max(round(me.tdee * SURPLUS_SHARE, -1), 50)
+
+    def ask_metric():
+        print("只要填一個目標，其他由程式推算")
+        return metrics[ask_choice("要填哪一個？", {"1": "目標體重", "2": "目標體脂率", "3": "目標肌肉量"})]
+
+    def ask_kind():
+        print("報告上的三種數字不同：\n"
+              "  骨骼肌重：附在骨頭上、可以自己控制的肌肉，InBody 等報告常見\n"
+              "  肌肉量：通常還包含內臟和水分，但不含骨頭的礦物質，各品牌定義可能不同，比骨骼肌重大\n"
+              "  除脂體重：體重扣掉脂肪，還包含骨頭、內臟和水分，數字最大")
+        return ask_choice("你的目標是哪一種？", MUSCLE_KINDS)
+
+    def ask_shape():
+        print("體態類型 (體脂率是參考值，沒有好壞之分)：")
+        for name, by_sex in SHAPES.values():
+            print(f"  {name}：體脂約 {by_sex[old['sex']][0]}%")
+        return ask_choice("想要的體態類型", {key: name for key, (name, _) in SHAPES.items()})
+
+    def required(prompt, low, high, hint="必填"):
+        while True:
+            value = ask_number(prompt, low, high, None, hint)
+            if value is not None:
+                return value
+            print("  這一題需要填數字，要換別的目標請輸入 - 返回")
+
+    def ask_value(a):
+        if a["metric"] == "weight":
+            return required("目標體重 kg", 30, 250)
+        if a["metric"] == "body_fat":
+            return required("目標體脂率 %", 5, 60)
+        return required(f"目標{MUSCLE_KINDS[a['kind']]} kg", 5, 150)
+
+    def estimate(a):
+        ratio = a["muscle_now"] / me.lean_mass if "muscle_now" in a else 1
+        value = a["value"] / ratio if a["metric"] == "lean" else a["value"]
+        return estimate_goal(old, weight, a["direction"], a["metric"], value, a.get("shape"))
+
+    def ask_weight(a):
+        target, body_fat, reason = estimate(a)
+        print(f"推算結果 (估計值，{reason})：體重 {target:.1f}kg / 體脂 {body_fat:.1f}% / "
+              f"除脂體重 {target * (1 - body_fat / 100):.1f}kg")
+        print("可以直接按 Enter 採用，或輸入想改的數字；除脂體重會跟著重算")
+        return ask_number("目標體重 kg", 30, 250, target, f"{target:.1f}")
+
+    def ask_body_fat(a):
+        body_fat = estimate(a)[1]
+        return ask_number("目標體脂率 %", 5, 60, body_fat, f"{body_fat:.1f}")
+
+    def ask_pace(a):
+        if a["direction"] == LOSE:
+            return ask_number("每日熱量赤字 kcal (建議 200-500)", 50, 750, old["deficit"], f"{old['deficit']:g}")
+        saved = (old.get("goal") or {}).get("surplus") or default_surplus
+        return ask_number(f"每日熱量盈餘 kcal (建議約 {me.tdee * 0.05:.0f}-{me.tdee * MAX_SURPLUS_SHARE:.0f}，"
+                          "有多年訓練經驗的人取低一點)", 50, 1000, saved, f"{saved:g}")
+
+    def build(a):
+        goal = {"direction": a["direction"], "shape": a.get("shape"),
+                "weight_kg": a["weight"], "body_fat": a["body_fat"]}
+        if "muscle_now" in a:
+            goal.update(muscle_kind=MUSCLE_KINDS[a["kind"]], muscle_ratio=a["muscle_now"] / me.lean_mass)
+        if a["direction"] == GAIN:
+            goal["surplus"] = a["pace"]
+        # 體脂目標和赤字也寫回原本的欄位，舊版程式仍讀得懂
+        profile = {**old, "goal": goal, "target_body_fat": a["body_fat"]}
+        if a["direction"] == LOSE:
+            profile["deficit"] = a["pace"]
+        return profile
+
+    def confirm(a):
+        profile = build(a)
+        print(f"\n{DIRECTIONS[a['direction']]}目標：{describe_goal(profile)}")
+        by_formula = BodySystem({**profile, "coach_target": None}, weight)
+        print(f"每日目標 (不運動時)：{format_target(by_formula.daily_target(0))}"
+              f"{'，供參考，仍以教練數字為準' if old.get('coach_target') else ''}")
+        for note in goal_notes(profile, profile["goal"], weight):
+            print(f"！{note}")
+        return confirm_save()
+
+    def questions(a):
+        """依目前的回答列出所有題目 (欄位, 提問函式)"""
+        names = {str(i): key for i, key in enumerate(DIRECTIONS, 1)}
+        labels = {number: DIRECTIONS[key] for number, key in names.items()}
+        steps = [("direction", lambda: names[ask_choice("目標方向", labels)]), ("metric", ask_metric)]
+        if a.get("metric") == "lean":
+            steps.append(("kind", ask_kind))
+            if a.get("kind") in ("1", "2"):
+                name = MUSCLE_KINDS[a["kind"]]
+                steps.append(("muscle_now", lambda: required(f"目前的{name} kg (同一台機器的報告，用來換算)",
+                                                             5, round(me.lean_mass, 1))))
+        steps.append(("value", lambda: ask_value(a)))
+        if a.get("metric") != "body_fat" or a.get("direction") == GAIN:  # 其他情況用不到體態類型
+            steps.append(("shape", ask_shape))
+        steps += [("weight", lambda: ask_weight(a)), ("body_fat", lambda: ask_body_fat(a))]
+        if a.get("direction") != MAINTAIN:
+            steps.append(("pace", lambda: ask_pace(a)))
+        return steps + [("save", lambda: confirm(a))]
+
+    def named(done):
+        a = {}
+        for value in done:  # 後面有哪些題目由前面的回答決定，所以逐題對應
+            a[questions(a)[len(a)][0]] = value
+        return a
+
+    def next_step(done):
+        a = named(done)
+        steps = questions(a)
+        return steps[len(done)][1] if len(done) < len(steps) else None
+
+    profile = build(named(wizard(next_step)))
+    save_json(PROFILE_FILE, profile)
+    print("已儲存目標設定")
+    return profile
+
+
+# ---------- 教練目標 ----------
 def format_target(target: dict) -> str:
     return " / ".join(f"{label} {target[key]:.0f}{unit}" for key, label, unit in NUTRIENTS)
 
@@ -446,11 +728,13 @@ def load_profile() -> dict:
     if PROFILE_FILE.exists():
         return {**DEFAULT_PROFILE, **load_json(PROFILE_FILE, {})}
     print("第一次使用，請先確認個人資料")
+    draft = DEFAULT_PROFILE
     while True:
         try:
-            return edit_profile(DEFAULT_PROFILE)
+            draft = edit_profile(draft, first=True)  # 返回時保留已填的資料
+            return edit_goal(draft)
         except Back:
-            print("  第一次使用需要先完成個人資料")
+            print("  第一次使用需要先完成個人資料和目標，請重新輸入")
 
 
 # ---------- 統計 ----------
@@ -484,7 +768,7 @@ def lift_days(records: list, day: str) -> int:
     return len({r["date"] for r in records if r["did_lifting"] and start <= r["date"] <= day})
 
 
-def weight_trend(weights: dict, today: str) -> str:
+def weight_trend(weights: dict, today: str, direction: str = LOSE) -> str:
     """比較最近 7 天與前 7 天的平均體重，避免被單日水分變化誤導"""
     def average(newest, oldest):
         values = [w for d, w in weights.items() if days_back(today, oldest) <= d <= days_back(today, newest)]
@@ -495,7 +779,24 @@ def weight_trend(weights: dict, today: str) -> str:
         return "體重趨勢：資料不足 (前後兩週各量 3 次以上才能比較)"
     change = now - before
     rate = change / before * 100
-    if rate < -1:
+    slow, fast = GAIN_RATE
+    if direction == GAIN and rate <= fast:
+        if rate < -0.1:
+            note = "下降中；增肌時體重通常會慢慢上升，先檢查漏記，再考慮多吃一點"
+        elif rate <= 0.1:
+            note = "大致持平；若連續 2-4 週如此，可以把盈餘調高一點"
+        elif rate < slow:
+            note = "緩慢上升，可以繼續觀察"
+        else:
+            note = f"上升速度符合增肌參考值 (每週 {slow:g}-{fast:g}%)"
+    elif direction == GAIN:
+        note = "上升較快，可能多增加水分或脂肪；若連續 2-4 週如此，可以把盈餘調低一點"
+    elif direction == MAINTAIN and rate >= -1:
+        if abs(rate) <= slow:
+            note = "大致維持，符合目標"
+        else:
+            note = f"{'上升' if rate > 0 else '下降'}中；可能是水分變化，若連續 2-4 週如此，再微調吃的量"
+    elif rate < -1:
         note = "下降太快，可能掉到肌肉或水分，考慮多吃一點"
     elif rate < -0.1:
         note = "下降速度合理"
@@ -671,10 +972,16 @@ def show_summary(profile: dict, records: list, weights: dict, day: str, cheat_da
         advice = me.cheat_range(total["burn"])
         (low, high), (carbs_low, carbs_high) = advice["kcal"], advice["carbs"]
         print("作弊日：照常記錄，不判定吃太多。其他天照原本的目標，不用刻意少吃或多運動來補償")
-        print(f"作弊日建議範圍：熱量 {low:.0f}-{high:.0f} kcal，蛋白質 {advice['protein']:.0f}g 以上，"
-              f"脂肪約 {advice['fat']:.0f}g，碳水 {carbs_low:.0f}-{carbs_high:.0f}g (知識庫：作弊日怎麼吃)")
+        kcal_text, carbs_text = f"{low:.0f}-{high:.0f}", f"{carbs_low:.0f}-{carbs_high:.0f}"
+        if me.goal and me.direction != LOSE and high - low < 1:
+            print(f"{DIRECTIONS[me.direction]}時平常就吃到總消耗左右或以上，不需要再加量，照平常的目標即可")
+            kcal_text, carbs_text = f"約 {low:.0f}", f"約 {carbs_low:.0f}"
+        print(f"作弊日建議範圍：熱量 {kcal_text} kcal，蛋白質 {advice['protein']:.0f}g 以上，"
+              f"脂肪約 {advice['fat']:.0f}g，碳水 {carbs_text}g (知識庫：作弊日怎麼吃)")
         if finished and total["kcal"] > high + BALANCE_MARGIN:  # 當天還沒結束時由判定說明
             print(f"比建議範圍多 {total['kcal'] - high:.0f} kcal，供參考；接下來照平常的目標吃就好")
+    if me.goal:
+        print(f"目標方向：{DIRECTIONS[me.direction]}")
     print(f"運動：{total['exercise'] or '無'}")
     print(f"運動消耗 {total['burn']:.0f} kcal，總消耗 {me.tdee + total['burn']:.0f} kcal")
     if me.coach:
@@ -682,7 +989,9 @@ def show_summary(profile: dict, records: list, weights: dict, day: str, cheat_da
     for key, label, unit in NUTRIENTS:
         left = target[key] - total[key]
         status = f"還可吃 {left:.0f}{unit}" if left >= 0 else f"已超過 {-left:.0f}{unit}"
-        if cheat and left < 0:
+        if me.direction == GAIN and left > 0:
+            status = f"還差 {left:.0f}{unit}"
+        if (cheat or me.direction == GAIN) and left < 0:
             status = f"比目標多 {-left:.0f}{unit}"
         if key in ("protein", "fat"):  # 這兩項是下限，超過不算問題
             status = f"還差 {left:.0f}{unit}" if left > 0 else "已達標"
@@ -693,7 +1002,7 @@ def show_summary(profile: dict, records: list, weights: dict, day: str, cheat_da
     print(f"判定：{result}")
     for warning in warnings + me.coach_notes(total["burn"]):
         print(f"提醒：{warning}")
-    print(weight_trend(weights, day))
+    print(weight_trend(weights, day, me.direction))
 
 
 def load_topics() -> list:
@@ -773,7 +1082,7 @@ def styles_xml() -> str:
             '</styleSheet>')
 
 
-def sheet_xml(name: str, rows: list) -> str:
+def sheet_xml(name: str, rows: list, mark_over: bool = True) -> str:
     heads = rows[0]
     letters = [chr(ord("A") + i) for i in range(len(heads))]
 
@@ -825,10 +1134,10 @@ def sheet_xml(name: str, rows: list) -> str:
     cols = "".join(f'<col min="{i}" max="{i}" customWidth="1" width="{round(w * 1.15) + 4}"/>'
                    for i, w in enumerate(widths, 1))
 
-    # 剩餘額度變成負數 (超標) 時標紅；作弊日保留數字但不標紅
+    # 剩餘額度變成負數 (超標) 時標紅；作弊日保留數字但不標紅；維持和增肌整份都不標 (mark_over=False)
     remaining = [letter for letter, h in zip(letters, heads) if h.startswith("剩餘")]
     highlight = ""
-    if remaining:
+    if remaining and mark_over:
         result = letters[heads.index("結果")]
         highlight = (f'<conditionalFormatting sqref="{remaining[0]}3:{remaining[-1]}{len(rows) + 1}">'
                      '<cfRule type="expression" dxfId="0" priority="1">'
@@ -847,7 +1156,7 @@ def sheet_xml(name: str, rows: list) -> str:
             f"{highlight}</worksheet>")
 
 
-def write_xlsx(path: Path, sheets: dict):
+def write_xlsx(path: Path, sheets: dict, mark_over: bool = True):
     ns = "http://schemas.openxmlformats.org"
     head = '<?xml version="1.0" encoding="UTF-8"?>'
     ids = range(1, len(sheets) + 1)
@@ -876,7 +1185,7 @@ def write_xlsx(path: Path, sheets: dict):
         "xl/styles.xml": styles_xml(),
     }
     for i, (name, rows) in zip(ids, sheets.items()):
-        files[f"xl/worksheets/sheet{i}.xml"] = sheet_xml(name, rows)
+        files[f"xl/worksheets/sheet{i}.xml"] = sheet_xml(name, rows, mark_over)
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         for name, content in files.items():
             z.writestr(name, content)
@@ -911,13 +1220,35 @@ def export_excel(profile: dict, records: list, weights: dict, cheat_days=()):
         detail.append([r["date"], r["time"]]
                       + [round(r[k], 1) for k in ("kcal", "protein", "fat", "carbs", "burn")]
                       + [r["exercise"]])
-    write_xlsx(EXCEL_FILE, {"每日總結": daily, "明細": detail})
+    write_xlsx(EXCEL_FILE, {"每日總結": daily, "明細": detail},
+               BodySystem(profile).direction == LOSE)
 
 
 # ---------- 主程式 ----------
 MENU = {"1": "記飲食", "2": "記運動", "3": "記體重", "4": "看某天摘要", "5": "刪除錯誤記錄",
         "6": "身體知識", "7": "匯出 Excel", "8": "修改個人資料", "9": "清空記錄", "10": "教練目標",
-        "11": "作弊日", "0": "離開"}
+        "11": "作弊日", "12": "目標設定", "0": "離開"}
+
+
+def goal_progress(me: BodySystem) -> str:
+    """目標設定的進度與預估時間"""
+    gap = me.target_weight - me.weight
+    if me.direction == GAIN:
+        if gap <= 0:
+            return "已達到目標體重，可以用選單 12 改成維持或設定下一階段"
+        if me.deficit >= 0:
+            return f"需增加 {gap:.1f}kg，教練目標不高於不含運動的總消耗，無法估算時間"
+        slow, fast = (gap / (me.weight * rate / 100) for rate in GAIN_RATE)
+        return (f"需增加 {gap:.1f}kg，以每週增加體重的 {GAIN_RATE[0]:g}-{GAIN_RATE[1]:g}% 計算，"
+                f"約 {fast:.0f}-{slow:.0f} 週 (粗估；肌肉增加通常更慢)")
+    if me.direction == MAINTAIN:
+        return f"和目標體重相差 {gap:+.1f}kg；維持方向不估算時間，看 7 日平均體重即可"
+    if me.fat_to_lose < 0.1:
+        return "脂肪量已達到目標，可以用選單 12 改成維持或增肌"
+    if me.days_needed is None:
+        return f"需減脂 {me.fat_to_lose:.1f}kg，教練目標不低於不含運動的總消耗，無法估算天數"
+    how = "照教練目標、不計運動" if me.coach else "至少"
+    return f"需減脂 {me.fat_to_lose:.1f}kg，{how}約 {me.days_needed:.0f} 天 (粗估，實際通常更久)"
 
 
 def show_header(profile: dict, weights: dict):
@@ -927,7 +1258,10 @@ def show_header(profile: dict, weights: dict):
     print(f"BMR {me.bmr:.0f} / 不含運動總消耗 {me.tdee:.0f} kcal")
     if me.coach:
         print(f"教練目標：{format_target(me.coach)}")
-    if me.fat_to_lose:
+    if me.goal:
+        print(f"目標方向：{DIRECTIONS[me.direction]}，{describe_goal(profile)}")
+        print(goal_progress(me))
+    elif me.fat_to_lose:
         if me.days_needed is None:
             days = "教練目標不低於不含運動的總消耗，無法估算天數"
         elif me.coach:
@@ -1004,6 +1338,12 @@ def main():
                 show_header(profile, weights)
             except Back:
                 print("  未修改教練目標")
+        elif choice == "12":
+            try:
+                profile = edit_goal(profile, weight_on(weights, today))
+                show_header(profile, weights)
+            except Back:
+                print("  未修改目標設定")
         elif choice == "9":
             print("舊記錄會改名備份。")
             if input("確定清空？ [1.清空  2.取消]: ").strip() == "1":
