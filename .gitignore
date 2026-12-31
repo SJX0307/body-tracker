@@ -1,0 +1,11 @@
+# 個人資料與記錄，不可上傳
+body_profile.json
+body_records.*
+body_weights.*
+*backup*
+*.tmp
+
+__pycache__/
+*.pyc
+.venv/
+.env
