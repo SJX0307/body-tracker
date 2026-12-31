@@ -5,15 +5,17 @@
 """
 import argparse
 import contextlib
+import http.client
 import io
 import json
 import math
+import os
 import re
 import sys
 import threading
 import traceback
 import webbrowser
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -113,8 +115,10 @@ def get_state(day_text) -> dict:
     weights = bt.load_json(bt.WEIGHT_FILE, {})
     cheat_days = bt.load_cheat_days()
     day = read_date(day_text, bt.CHEAT_AHEAD_DAYS, cheat_days)
+    last_day = (date.today() + timedelta(days=bt.CHEAT_AHEAD_DAYS)).isoformat()
     return {
         "today": date.today().isoformat(),
+        "last_day": max({last_day} | cheat_days),   # 日期欄最多能選到這一天
         "has_profile": bt.PROFILE_FILE.exists(),
         "profile": profile,
         "header": printed(bt.show_header, profile, weights),
@@ -145,7 +149,7 @@ def post_food(data: dict) -> dict:
     bt.save_json(bt.RECORD_FILE, records)
     weights = bt.load_json(bt.WEIGHT_FILE, {})
     per_meal = bt.BodySystem(profile, bt.weight_on(weights, day)).weight * 0.3
-    message = "已記錄"
+    message = f"已記錄到 {day}"
     if kcal >= 300 and protein < per_meal:
         message += f"。小提醒：正餐的蛋白質抓 {per_meal:.0f}g 以上，分散到三四餐較有利肌肉合成"
     return {"message": message}
@@ -180,7 +184,7 @@ def post_exercise(data: dict) -> dict:
     records.append({"date": day, "time": bt.entry_time(day), "kcal": 0.0, "protein": 0.0, "fat": 0.0,
                     "carbs": 0.0, "burn": burn, "exercise": "、".join(details), "did_lifting": did_lifting})
     bt.save_json(bt.RECORD_FILE, records)
-    return {"message": f"已記錄，約多消耗 {burn:.0f} kcal"}
+    return {"message": f"已記錄到 {day}，約多消耗 {burn:.0f} kcal"}
 
 
 def post_weight(data: dict) -> dict:
@@ -190,7 +194,7 @@ def post_weight(data: dict) -> dict:
     weights = bt.load_json(bt.WEIGHT_FILE, {})
     weights[day] = value
     bt.save_json(bt.WEIGHT_FILE, weights)
-    return {"message": "已記錄 (同一天重複輸入會覆蓋)"}
+    return {"message": f"已記錄到 {day} (同一天重複輸入會覆蓋)"}
 
 
 def post_delete(data: dict) -> dict:
@@ -356,11 +360,24 @@ def post_export(data: dict) -> dict:
 def post_clear(data: dict) -> dict:
     if data.get("confirm") is not True:
         raise Invalid("未確認，沒有清空")
+    before = [path for path in (bt.RECORD_FILE, bt.WEIGHT_FILE, bt.CHEAT_FILE, bt.EXCEL_FILE) if path.exists()]
+    if not before:
+        return {"message": "沒有可清空的記錄"}
+    out = io.StringIO()
     try:
-        text = printed(bt.backup_and_clear)
-    except PermissionError:
-        raise Invalid("清空失敗：請先關閉 Excel 檔案再試一次")
-    return {"message": text or "沒有可清空的記錄"}
+        with contextlib.redirect_stdout(out):
+            bt.backup_and_clear()
+    except PermissionError:  # 檔案是一個一個改名，中途失敗時前面的已經清掉了
+        left = [path for path in before if path.exists()]
+        names = "、".join(path.name for path in left)
+        if left == before:
+            raise Invalid(f"沒有清空，資料都沒有變動：{names} 可能正被其他程式 (例如 Excel) 開啟，請關閉後再試一次")
+        if left == [bt.EXCEL_FILE]:
+            notes = [f"{names} 沒有處理到，可能正在 Excel 開啟。它只是舊的報表，關閉後下次匯出會重寫"]
+            return {"message": "記錄已清空\n" + out.getvalue().strip(), "notes": notes}
+        notes = [f"還沒清空：{names}。請關閉正在使用這些檔案的程式，再按一次清空"]
+        return {"message": "只清空了一部分\n" + out.getvalue().strip(), "notes": notes}
+    return {"message": "記錄已清空\n" + out.getvalue().strip()}
 
 
 POSTS = {
@@ -372,6 +389,11 @@ POSTS = {
 
 
 # ---------- 伺服器 ----------
+class Server(ThreadingHTTPServer):
+    # Windows 的 SO_REUSEADDR 會讓兩個程式同時使用同一個連接埠，無法發現已經開著
+    allow_reuse_address = os.name != "nt"
+
+
 class Handler(BaseHTTPRequestHandler):
     def send(self, status: int, body: bytes, content_type: str, extra=()):
         self.send_response(status)
@@ -379,6 +401,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")   # 不讓其他網站把這個網頁嵌進去
         for name, value in extra:
             self.send_header(name, value)
         self.end_headers()
@@ -415,6 +438,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, PAGE_FILE.read_bytes(), "text/html; charset=utf-8")
             elif url.path == "/api/state":
                 self.send_json(200, get_state(parse_qs(url.query).get("date", [""])[0]))
+            elif url.path == "/api/ping":   # 讓重複執行的程式認出已經開著的網頁
+                self.send_json(200, {"app": "body-tracker", "folder": str(bt.BASE_DIR)})
             elif url.path == "/api/knowledge":
                 self.send_json(200, {"topics": bt.load_topics()})
             elif url.path == "/download/excel" and bt.EXCEL_FILE.exists():
@@ -458,19 +483,43 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def main():
+def running_folder(port: int):
+    """這個連接埠上如果是身體記錄系統，回傳它的資料夾；不是就回傳 None"""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request("GET", "/api/ping")
+        data = json.loads(connection.getresponse().read(MAX_BODY).decode("utf-8"))
+        return data["folder"] if data["app"] == "body-tracker" else None
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        return None
+    finally:
+        connection.close()
+
+
+def main() -> int:
+    """回傳結束代碼；不是 0 時 start_web.bat 會讓視窗停住，才看得到訊息"""
     parser = argparse.ArgumentParser(description="身體記錄系統網頁介面")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true", help="不要自動開瀏覽器")
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):  # 輸出被導向時，系統編碼可能印不出中文
         sys.stdout.reconfigure(errors="replace")
-    try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    except OSError:
-        print(f"無法使用連接埠 {args.port}，可能已經開著了；或用 --port 換一個號碼")
-        return
     url = f"http://127.0.0.1:{args.port}"
+    try:
+        server = Server(("127.0.0.1", args.port), Handler)
+    except OSError:
+        folder = running_folder(args.port)
+        if folder == str(bt.BASE_DIR):
+            print(f"身體記錄系統已經開著了，直接使用：{url}")
+            if not args.no_browser:
+                webbrowser.open(url)
+            return 0
+        if folder:
+            print(f"另一個資料夾的身體記錄系統正開著：{folder}\n請先關閉那個執行視窗，再重新執行")
+        else:
+            print(f"無法使用連接埠 {args.port}，可能有其他程式正在使用。"
+                  f"可以換一個號碼，例如 py web_app.py --port 8800")
+        return 1
     print(f"身體記錄系統：{url}\n要結束請按 Ctrl+C 或關閉這個視窗")
     if not args.no_browser:
         webbrowser.open(url)
@@ -480,7 +529,8 @@ def main():
         print("\n已結束")
     finally:
         server.server_close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

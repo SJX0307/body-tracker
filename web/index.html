@@ -35,7 +35,7 @@
   .warn { color:var(--warn); }
   li { margin:4px 0; }
   li button { padding:2px 8px; margin-left:8px; font-size:.85rem; }
-  #message { position:sticky; top:0; z-index:1; border-color:var(--accent); }
+  #message { white-space:pre-wrap; position:sticky; top:0; z-index:1; border-color:var(--accent); }
   #message.error { border-color:var(--bad); color:var(--bad); }
   [hidden] { display:none !important; }
 </style>
@@ -51,7 +51,7 @@
     <div class="card">
       <div class="row">
         <button type="button" id="prev" aria-label="前一天">‹</button>
-        <input type="date" id="date" aria-label="日期">
+        <input type="date" id="date" min="2000-01-01" aria-label="日期">
         <button type="button" id="next" aria-label="後一天">›</button>
         <button type="button" id="goToday">今天</button>
         <label class="row"><input type="checkbox" id="cheat"> 作弊日</label>
@@ -189,7 +189,9 @@
 const $ = (id) => document.getElementById(id);
 const TABS = { today: "記錄", profile: "個人資料", goal: "目標", coach: "教練目標", knowledge: "身體知識", data: "匯出/清空" };
 let state = null;
-let selected = "";   // 空字串代表今天
+let selected = "";   // 空字串代表今天，過了半夜會自動換成新的一天
+let pending = null;  // 正在切換日期時的 Promise，結果是有沒有成功
+let ticket = 0;      // 只採用最後一次讀取的結果
 
 function el(tag, text, className) {
   const node = document.createElement(tag);
@@ -224,15 +226,26 @@ async function api(path, body) {
 async function send(path, body, form) {
   try {
     const data = await api(path, body);
-    say([data.message, ...(data.notes || []).map((n) => "！" + n)].join("\n"));
-    $("message").style.whiteSpace = "pre-wrap";
+    const text = [data.message, ...(data.notes || []).map((n) => "！" + n)].join("\n");
+    say(text);
     if (form) form.reset();
-    await load();
+    try {
+      await load();
+    } catch (err) {   // 已經存好了，不能讓人以為失敗而重複記
+      say(`${text}\n！已經存好，不用再記一次；但畫面沒有更新，請重新整理網頁 (${err.message})`);
+    }
     return data;
   } catch (err) {
     say(err.message, true);
     return null;
   }
+}
+
+/* 記到畫面上的日期；沒有特別選日期就由程式決定今天是哪一天 */
+async function record(path, form, extra) {
+  if (pending && !await pending) return;   // 日期沒有切換成功，先不要存
+  if (restoreDate()) return;
+  send(path, { ...fields(form), ...extra, date: selected }, form);
 }
 
 function fields(form) {
@@ -268,7 +281,9 @@ function meter(label, got, goal, unit, isFloor) {
 
 function renderDay() {
   const day = state.day;
-  $("date").value = day.date;
+  // 沒有改變就不要重設，否則會打斷正在用鍵盤輸入的日期
+  if ($("date").max !== state.last_day) $("date").max = state.last_day;
+  if ($("date").value !== day.date) $("date").value = day.date;
   $("cheat").checked = day.cheat;
   $("logForms").hidden = day.future || !state.has_profile;
   const meters = [];
@@ -330,17 +345,32 @@ function renderForms() {
   goalFields();
 }
 
-async function load() {
-  state = await api("/api/state?date=" + encodeURIComponent(selected));
+/* 讀取成功才換日期，所以 selected 和畫面永遠一致。dayOnly 不重填表單，保留正在輸入的內容 */
+async function load(date = selected, dayOnly = false) {
+  const mine = ++ticket;
+  const result = await api("/api/state?date=" + encodeURIComponent(date));
+  if (mine !== ticket) return;
+  state = result;
+  selected = date === state.today ? "" : date;
   $("header").textContent = state.header.replace(/^=== .*?\((.*)\) ===/, "$1").trim();
   renderDay();
-  renderForms();
+  if (!dayOnly) renderForms();
 }
 
 function go(date) {
-  selected = date === (state && state.today) ? "" : date;
   $("message").hidden = true;
-  load().catch((err) => say(err.message, true));
+  const mine = pending = load(date).then(() => true, (err) => {
+    if (state) $("date").value = state.day.date;   // 退回原本的日期
+    say(err.message, true);
+    return false;
+  }).finally(() => { if (pending === mine) pending = null; });
+}
+
+/* 網頁開著過夜時，換到新的一天。自己選了其他日期就不動 */
+function checkNewDay() {
+  const now = new Date();
+  const today = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, "0")).join("-");
+  if (state && !selected && !pending && state.today !== today) load("", true).catch(() => {});
 }
 
 function step(days) {
@@ -399,31 +429,47 @@ $("tabs").append(...Object.entries(TABS).map(([key, name]) => {
   return button;
 }));
 
-$("date").onchange = (e) => go(e.target.value);
+/* 日期只打到一半 (例如年份 0002) 或超出範圍時先不切換，離開欄位再退回原本的日期 */
+function restoreDate() {
+  const box = $("date");
+  if (!state || pending || box.value === state.day.date) return false;
+  say(box.value > box.max ? `最多只能選到 ${box.max}，已退回 ${state.day.date}` : `日期不完整或太早，已退回 ${state.day.date}`, true);
+  box.value = state.day.date;
+  return true;
+}
+$("date").onchange = (e) => { if (e.target.value && e.target.validity.valid) go(e.target.value); };
+$("date").onblur = restoreDate;
 $("prev").onclick = () => step(-1);
 $("next").onclick = () => step(1);
 $("goToday").onclick = () => go(state.today);
 $("cheat").onchange = async (e) => {
-  if (!await send("/api/cheat", { date: state.day.date, marked: e.target.checked })) e.target.checked = state.day.cheat;
+  const marked = e.target.checked;
+  if (pending && !await pending) return;
+  if (!await send("/api/cheat", { date: selected, marked })) e.target.checked = state.day.cheat;
 };
 
 for (const name of ["food", "weight"]) {
   $(name).onsubmit = (e) => {
     e.preventDefault();
-    send("/api/" + name, { ...fields(e.target), date: state.day.date }, e.target);
+    record("/api/" + name, e.target);
   };
 }
 $("exercise").onsubmit = (e) => {
   e.preventDefault();
   const lifting = {};
   e.target.querySelectorAll("select[data-part]").forEach((s) => { if (s.value) lifting[s.dataset.part] = s.value; });
-  send("/api/exercise", { ...fields(e.target), lifting, date: state.day.date }, e.target);
+  record("/api/exercise", e.target, { lifting });
 };
 $("profile").onsubmit = (e) => { e.preventDefault(); send("/api/profile", fields(e.target)); };
 $("coach").onsubmit = (e) => { e.preventDefault(); send("/api/coach", fields(e.target)); };
 $("clearCoach").onclick = () => { if (confirm("確定清除教練目標？")) send("/api/coach", { clear: true }); };
 
 $("goal").onsubmit = (e) => { e.preventDefault(); preview(false); };
+$("previewBox").onkeydown = (e) => {   // Enter 會觸發「推算」而蓋掉改過的數字，改成用這些數字重算
+  if (e.key !== "Enter" || e.target.tagName !== "INPUT") return;
+  e.preventDefault();
+  preview(true);
+};
 $("goal").onchange = (e) => {
   goalFields();
   if (!$("previewBox").contains(e.target)) $("previewBox").hidden = true;
@@ -440,6 +486,10 @@ $("export").onclick = async () => {
 $("clear").onclick = () => {
   if (confirm("舊記錄會改名備份。確定清空？")) send("/api/clear", { confirm: true });
 };
+
+setInterval(checkNewDay, 30000);
+document.addEventListener("visibilitychange", checkNewDay);
+window.addEventListener("focus", checkNewDay);
 
 load().then(() => {
   show(state.has_profile ? "today" : "profile");
