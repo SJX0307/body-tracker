@@ -1,5 +1,6 @@
 """每日飲食 / 運動 / 體重記錄與減脂計算"""
 import json
+import re
 import traceback
 import zipfile
 from datetime import date, datetime, timedelta
@@ -199,6 +200,27 @@ def load_json(path: Path, default):
         return json.loads(path.read_text(encoding="utf-8-sig"))  # 容許記事本加上的 BOM
     except ValueError as err:
         raise ValueError(f"{path.name} 格式損毀，請修正或改名後再執行 (原檔未被更動)") from err
+
+
+def fill_record(record: dict) -> dict:
+    """補上舊記錄缺少 (或為 null) 的欄位；原有的值與其他欄位都保留"""
+    known = {k: v for k, v in record.items() if v is not None}
+    r = {**record, "time": "未知", "protein": 0.0, "fat": 0.0, "carbs": 0.0,
+         "burn": 0.0, "exercise": "", **known}
+    if "kcal" not in known:  # 和記飲食相同，用 4/4/9 換算
+        r["kcal"] = r["protein"] * 4 + r["carbs"] * 4 + r["fat"] * 9
+    if "did_lifting" not in known:  # 重訓的運動內容一定有「15下x3組」這類文字
+        r["did_lifting"] = bool(re.search(r"\d+下x\d+組", r["exercise"]))
+    return r
+
+
+def load_records() -> list:
+    """讀取飲食 / 運動記錄。只在記憶體補欄位，不會因為讀取而改寫檔案"""
+    records = load_json(RECORD_FILE, [])
+    for i, r in enumerate(records, 1):
+        if not r.get("date"):  # 日期無法推測，不能亂補
+            raise ValueError(f"{RECORD_FILE.name} 第 {i} 筆缺少日期 date，請補上後再執行 (原檔未被更動)")
+    return [fill_record(r) for r in records]
 
 
 def save_json(path: Path, data):
@@ -735,7 +757,7 @@ def run_dated(choice: str, profile: dict, records: list, weights: dict):
 
 def main():
     profile = load_profile()
-    records = load_json(RECORD_FILE, [])
+    records = load_records()
     weights = load_json(WEIGHT_FILE, {})
     show_header(profile, weights)
     today = date.today().isoformat()
@@ -772,7 +794,7 @@ def main():
                 try:
                     backup_and_clear()
                 finally:  # 即使中途失敗，記憶體也要和檔案一致
-                    records = load_json(RECORD_FILE, [])
+                    records = load_records()
                     weights = load_json(WEIGHT_FILE, {})
         else:
             print("  請輸入選項編號")
