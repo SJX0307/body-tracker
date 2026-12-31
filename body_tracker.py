@@ -106,20 +106,40 @@ class BodySystem:
 
 
 # ---------- 輸入工具 ----------
-def ask_yes_no(prompt: str) -> bool:
+BACK = ("-", "－")  # 任何輸入欄位打這個符號，就回到上一步
+
+
+class Back(Exception):
+    """使用者要求返回上一步"""
+
+
+def read(prompt: str) -> str:
+    ans = input(prompt).strip()
+    if ans in BACK:
+        raise Back
+    return ans
+
+
+def wizard(next_step) -> list:
+    """依序提問並可返回上一步。next_step(已回答清單) 回傳下一題的函式，問完回傳 None。
+    在第一題返回時，Back 會往外丟給呼叫者。"""
+    answers = []
     while True:
-        ans = input(f"{prompt} (y/n): ").strip().lower()
-        if ans in ("y", "yes", "是"):
-            return True
-        if ans in ("n", "no", "否"):
-            return False
-        print("  請輸入 y 或 n")
+        step = next_step(answers)
+        if step is None:
+            return answers
+        try:
+            answers.append(step())
+        except Back:
+            if not answers:
+                raise
+            answers.pop()
 
 
 def ask_number(prompt: str, low: float = 0, high: float = 100000, default: float = 0.0,
                hint: str = "沒有直接按 Enter") -> float:
     while True:
-        ans = input(f"{prompt} ({hint}): ").strip()
+        ans = read(f"{prompt} ({hint}): ")
         if not ans:
             return default
         try:
@@ -131,19 +151,33 @@ def ask_number(prompt: str, low: float = 0, high: float = 100000, default: float
         print(f"  請輸入 {low:g} 到 {high:g} 之間的數字")
 
 
-def ask_choice(prompt: str, options: dict) -> str:
+def ask_choice(prompt: str, options: dict, default: str = None) -> str:
     text = "  ".join(f"{k}.{v}" for k, v in options.items())
+    hint = f" (Enter={options[default]})" if default else ""
     while True:
-        ans = input(f"{prompt} [{text}]: ").strip()
+        ans = read(f"{prompt} [{text}]{hint}: ")
+        if not ans and default:
+            return default
         if ans in options:
             return ans
         print("  請輸入選項編號")
 
 
+def ask_yes_no(prompt: str) -> bool:
+    return ask_choice(prompt, {"1": "是", "2": "否"}) == "1"
+
+
+def confirm_save() -> bool:
+    """最後確認；選 2 回到上一題修改"""
+    if ask_choice("確定儲存？", {"1": "儲存", "2": "返回上一步"}) == "2":
+        raise Back
+    return True
+
+
 def ask_date() -> str:
     today = date.today()
     while True:
-        ans = input("哪一天？ (Enter=今天，1=昨天，或輸入 年-月-日): ").strip()
+        ans = read("哪一天？ (Enter=今天，1=昨天，或輸入 年-月-日): ")
         if not ans:
             return today.isoformat()
         if ans == "1":
@@ -184,23 +218,37 @@ def backup_and_clear():
 
 # ---------- 個人資料 ----------
 def edit_profile(old: dict) -> dict:
-    print("\n--- 個人資料 (直接按 Enter 沿用括號裡的值) ---")
-    p = dict(old)
-    ans = input(f"性別 男/女 ({p['sex']}): ").strip()
-    if ans in ("男", "女"):
-        p["sex"] = ans
+    print("\n--- 個人資料 (Enter 沿用目前的值，- 返回上一步) ---")
+    sexes = {"1": "男", "2": "女"}
+    activities = {"1": 1.2, "2": 1.35, "3": 1.5}
 
-    def ask(key, label, low, high):
-        p[key] = ask_number(label, low, high, p[key], f"{p[key]:g}")
+    def number(label, key, low, high):
+        return key, lambda: ask_number(label, low, high, old[key], f"{old[key]:g}")
 
-    ask("age", "年齡", 10, 100)
-    ask("height_cm", "身高 cm", 120, 230)
-    ask("weight_kg", "體重 kg", 30, 250)
-    ask("body_fat", "目前體脂率 %", 5, 60)
-    ask("target_body_fat", "目標體脂率 %", 5, 60)
-    print("日常活動量 (不含運動)：1.2 久坐 / 1.35 常走動或站立 / 1.5 體力勞動")
-    ask("activity", "活動係數", 1.1, 1.9)
-    ask("deficit", "每日熱量赤字 kcal (建議 200-500)", 50, 750)
+    def ask_sex():
+        current = next(k for k, v in sexes.items() if v == old["sex"])
+        return sexes[ask_choice("性別", sexes, current)]
+
+    def ask_activity():
+        labels = {"1": "久坐", "2": "常走動或站立", "3": "體力勞動"}
+        current = next((k for k, v in activities.items() if v == old["activity"]), None)
+        if current is None:  # 保留手動改過的係數
+            labels["4"], activities["4"], current = f"維持 {old['activity']:g}", old["activity"], "4"
+        return activities[ask_choice("日常活動量 (不含運動)", labels, current)]
+
+    steps = [
+        ("sex", ask_sex),
+        number("年齡", "age", 10, 100),
+        number("身高 cm", "height_cm", 120, 230),
+        number("體重 kg", "weight_kg", 30, 250),
+        number("目前體脂率 %", "body_fat", 5, 60),
+        number("目標體脂率 %", "target_body_fat", 5, 60),
+        ("activity", ask_activity),
+        number("每日熱量赤字 kcal (建議 200-500)", "deficit", 50, 750),
+        (None, confirm_save),
+    ]
+    answers = wizard(lambda done: steps[len(done)][1] if len(done) < len(steps) else None)
+    p = {**old, **{key: value for (key, _), value in zip(steps, answers) if key}}
 
     if p["age"] < 18:
         print("！未滿 18 歲仍在發育，不建議自行減脂，請先詢問醫師或營養師")
@@ -218,7 +266,11 @@ def load_profile() -> dict:
     if PROFILE_FILE.exists():
         return {**DEFAULT_PROFILE, **load_json(PROFILE_FILE, {})}
     print("第一次使用，請先確認個人資料")
-    return edit_profile(DEFAULT_PROFILE)
+    while True:
+        try:
+            return edit_profile(DEFAULT_PROFILE)
+        except Back:
+            print("  第一次使用需要先完成個人資料")
 
 
 # ---------- 統計 ----------
@@ -281,10 +333,14 @@ def entry_time(day: str) -> str:
 
 def add_food(me: BodySystem, records: list, day: str):
     print("\n--- 本次攝取 (只填這次吃的量) ---")
-    kcal = ask_number("熱量 kcal")
-    protein = ask_number("蛋白質 g")
-    fat = ask_number("脂肪 g")
-    carbs = ask_number("碳水 g")
+    labels = ("熱量 kcal", "蛋白質 g", "脂肪 g", "碳水 g")
+
+    def next_step(done):
+        if len(done) < len(labels):
+            return lambda: ask_number(labels[len(done)])
+        return confirm_save if len(done) == len(labels) else None
+
+    kcal, protein, fat, carbs = wizard(next_step)[:4]
     if kcal == 0:  # 沒填熱量就用 4/4/9 換算
         kcal = protein * 4 + carbs * 4 + fat * 9
     if not kcal:
@@ -298,28 +354,58 @@ def add_food(me: BodySystem, records: list, day: str):
         print(f"小提醒：正餐的蛋白質抓 {per_meal:.0f}g 以上，分散到三四餐較有利肌肉合成")
 
 
+def ask_parts() -> list:
+    names = "  ".join(f"{k}.{v[0]}" for k, v in LIFTING.items())
+    while True:
+        raw = read(f"重訓部位 [{names}] (可多選，如 3,4): ")
+        parts = list(dict.fromkeys(raw.replace("，", ",").replace(",", " ").split()))
+        if parts and all(p in LIFTING for p in parts):
+            return parts
+        print("  請輸入選項編號")
+
+
 def add_exercise(me: BodySystem, records: list, day: str):
+    cardio = {k: v[0] for k, v in CARDIO.items()}
+    schemes = {k: f"{reps}下x{sets}組" for k, (sets, reps) in SCHEMES.items()}
+
+    def next_step(done):
+        # 依目前的回答決定下一題：分鐘 → (類型) → 是否重訓 → (部位 → 各部位組數) → 確認
+        if not done:
+            return lambda: ask_number("有氧分鐘數", high=600)
+        i = 1
+        if done[0] > 0:
+            if len(done) == i:
+                return lambda: ask_choice("有氧類型", cardio)
+            i += 1
+        if len(done) == i:
+            return lambda: ask_yes_no("是否重訓？")
+        lifting, i = done[i], i + 1
+        if lifting:
+            if len(done) == i:
+                return ask_parts
+            parts, i = done[i], i + 1
+            if len(done) < i + len(parts):
+                name = LIFTING[parts[len(done) - i]][0]
+                return lambda: ask_choice(f"{name}的組數", schemes)
+            i += len(parts)
+        if len(done) == i and (done[0] > 0 or lifting):
+            return confirm_save
+        return None
+
+    answers = wizard(next_step)
     burn, details, did_lifting = 0.0, [], False
-    minutes = ask_number("有氧分鐘數", high=600)
+    minutes = answers.pop(0)
     if minutes > 0:
-        name, met = CARDIO[ask_choice("有氧類型", {k: v[0] for k, v in CARDIO.items()})]
+        name, met = CARDIO[answers.pop(0)]
         kcal = me.burn(met, minutes)
         burn += kcal
         details.append(f"{name}{minutes:g}分({kcal:.0f}kcal)")
 
-    if ask_yes_no("是否重訓？"):
-        names = {k: v[0] for k, v in LIFTING.items()}
-        while True:
-            text = "  ".join(f"{k}.{v}" for k, v in names.items())
-            raw = input(f"重訓部位 [{text}] (可多選，如 3,4): ")
-            parts = list(dict.fromkeys(raw.replace("，", ",").replace(",", " ").split()))
-            if parts and all(p in names for p in parts):
-                break
-            print("  請輸入選項編號")
-        schemes = {k: f"{reps}下x{sets}組" for k, (sets, reps) in SCHEMES.items()}
-        for p in parts:
-            name, met = LIFTING[p]
-            sets, reps = SCHEMES[ask_choice(f"{name}的組數", schemes)]
+    if answers.pop(0):
+        parts = answers.pop(0)
+        for part, scheme in zip(parts, answers):
+            name, met = LIFTING[part]
+            sets, reps = SCHEMES[scheme]
             minutes = MOVEMENTS_PER_PART * sets * (reps * SEC_PER_REP + REST_SEC) / 60
             kcal = me.burn(met, minutes)
             burn += kcal
@@ -357,14 +443,19 @@ def delete_entries(records: list, day: str):
                   f"脂肪{r['fat']:g} 碳水{r['carbs']:g} {r['exercise']}")
         options = {str(i): r for i, r in enumerate(todays, 1)}
         ans = input("輸入要刪除的編號，沒有直接按 Enter: ").strip()
-        if not ans:
+        if not ans or ans in BACK:
             return
         if ans not in options:
             print("  請輸入清單上的編號")
-        elif ask_yes_no(f"確定刪除第 {ans} 筆？"):
-            records[:] = [r for r in records if r is not options[ans]]
-            save_json(RECORD_FILE, records)
-            print("  已刪除")
+        else:
+            try:
+                sure = ask_yes_no(f"確定刪除第 {ans} 筆？")
+            except Back:
+                continue
+            if sure:
+                records[:] = [r for r in records if r is not options[ans]]
+                save_json(RECORD_FILE, records)
+                print("  已刪除")
 
 
 def show_summary(profile: dict, records: list, weights: dict, day: str):
@@ -412,7 +503,7 @@ def show_knowledge():
         for i, (title, _) in enumerate(topics, 1):
             print(f"  {i}. {title}")
         ans = input("看哪一個？ (Enter 返回): ").strip()
-        if not ans:
+        if not ans or ans in BACK:
             return
         if ans.isdigit() and 1 <= int(ans) <= len(topics):
             title, body = topics[int(ans) - 1]
@@ -618,6 +709,30 @@ def show_header(profile: dict, weights: dict):
               f"需減脂 {me.fat_to_lose:.1f}kg，至少約 {me.days_needed:.0f} 天 (實際通常更久)")
 
 
+def run_dated(choice: str, profile: dict, records: list, weights: dict):
+    """需要選日期的功能。在第一題返回會回到日期，日期再返回則回主選單。"""
+    print("(任何欄位輸入 - 可返回上一步)")
+    while True:
+        try:
+            day = ask_date()
+        except Back:
+            return
+        me = BodySystem(profile, weight_on(weights, day))
+        try:
+            if choice == "1":
+                add_food(me, records, day)
+            elif choice == "2":
+                add_exercise(me, records, day)
+            elif choice == "3":
+                add_weight(weights, day)
+            elif choice == "5":
+                delete_entries(records, day)
+        except Back:
+            continue
+        show_summary(profile, records, weights, day)
+        return
+
+
 def main():
     profile = load_profile()
     records = load_json(RECORD_FILE, [])
@@ -633,17 +748,7 @@ def main():
         if choice == "0":
             return
         if choice in ("1", "2", "3", "4", "5"):
-            day = ask_date()
-            me = BodySystem(profile, weight_on(weights, day))
-            if choice == "1":
-                add_food(me, records, day)
-            elif choice == "2":
-                add_exercise(me, records, day)
-            elif choice == "3":
-                add_weight(weights, day)
-            elif choice == "5":
-                delete_entries(records, day)
-            show_summary(profile, records, weights, day)
+            run_dated(choice, profile, records, weights)
         elif choice == "6":
             show_knowledge()
         elif choice == "7":
@@ -656,10 +761,14 @@ def main():
             except PermissionError:
                 print("寫入失敗：請先關閉 Excel 檔案再匯出一次")
         elif choice == "8":
-            profile = edit_profile(profile)
-            show_header(profile, weights)
+            try:
+                profile = edit_profile(profile)
+                show_header(profile, weights)
+            except Back:
+                print("  未修改個人資料")
         elif choice == "9":
-            if input("舊記錄會改名備份。確定請輸入「清空」: ").strip() == "清空":
+            print("舊記錄會改名備份。")
+            if input("確定清空？ [1.清空  2.取消]: ").strip() == "1":
                 try:
                     backup_and_clear()
                 finally:  # 即使中途失敗，記憶體也要和檔案一致

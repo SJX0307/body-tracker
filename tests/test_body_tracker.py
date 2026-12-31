@@ -45,6 +45,36 @@ class BodySystemTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "bad.json"):
                 bs.load_json(bad, [])
 
+    def run_inputs(self, func, *answers):
+        with mock.patch("builtins.input", side_effect=answers), \
+             mock.patch.object(bs, "save_json"), mock.patch("builtins.print"):
+            return func()
+
+    def test_food_back_keeps_other_fields(self):
+        records = []
+        # 蛋白質打錯 → 返回重填；確認時選 2 → 重填碳水
+        self.run_inputs(lambda: bs.add_food(self.me, records, "2026-01-01"),
+                        "500", "99", "-", "30", "10", "1", "2", "60", "1")
+        r = records[0]
+        self.assertEqual((r["kcal"], r["protein"], r["fat"], r["carbs"]), (500, 30, 10, 60))
+
+    def test_exercise_back_changes_branch(self):
+        records = []
+        self.run_inputs(lambda: bs.add_exercise(self.me, records, "2026-01-01"),
+                        "30", "1", "-", "-", "0", "1", "3,4", "1", "-", "2", "1", "1")
+        self.assertTrue(records[0]["did_lifting"])
+        self.assertIn("臀12下x4組", records[0]["exercise"])
+        self.assertNotIn("慢跑", records[0]["exercise"])
+
+    def test_profile_uses_numbers(self):
+        p = self.run_inputs(lambda: bs.edit_profile(bs.DEFAULT_PROFILE),
+                            "2", "", "", "", "", "", "3", "", "1")
+        self.assertEqual((p["sex"], p["activity"], p["age"]), ("女", 1.5, 30))
+
+    def test_back_on_first_question_cancels(self):
+        with self.assertRaises(bs.Back):
+            self.run_inputs(lambda: bs.add_food(self.me, [], "2026-01-01"), "-")
+
 
 if __name__ == "__main__":
     unittest.main()
