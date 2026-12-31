@@ -80,3 +80,5 @@
 ```
 python -m unittest discover -s tests
 ```
+
+每次 push 或開 pull request 時，GitHub 也會自動執行同一組測試，結果顯示在儲存庫的 Actions 頁面。
