@@ -1,0 +1,683 @@
+"""每日飲食 / 運動 / 體重記錄與減脂計算"""
+import json
+import traceback
+import zipfile
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Optional
+from xml.sax.saxutils import escape
+
+BASE_DIR = Path(__file__).resolve().parent
+PROFILE_FILE = BASE_DIR / "body_profile.json"  # 個人資料
+RECORD_FILE = BASE_DIR / "body_records.json"   # 飲食 / 運動記錄
+WEIGHT_FILE = BASE_DIR / "body_weights.json"   # 體重記錄 {日期: 公斤}
+EXCEL_FILE = BASE_DIR / "body_records.xlsx"    # 匯出的 Excel
+KNOWLEDGE_FILE = BASE_DIR / "docs" / "knowledge.md"     # 身體知識 (每個 ## 是一個主題)
+
+# 範例預設值 (第一次執行時輸入自己的資料，存到 body_profile.json)
+DEFAULT_PROFILE = {
+    "sex": "男", "age": 30, "height_cm": 170.0, "weight_kg": 70.0,
+    "body_fat": 22.0, "target_body_fat": 18.0,   # 百分比
+    "activity": 1.2,                             # 只算日常活動，運動另外加
+    "deficit": 300.0,                            # 目標每日熱量赤字 (kcal)
+}
+
+# 有氧強度 (MET)
+CARDIO = {"1": ("慢跑", 7.0), "2": ("快走", 4.3), "3": ("衝刺", 11.0)}
+# 重訓部位強度 (MET)
+LIFTING = {"1": ("胸", 4.5), "2": ("背", 5.0), "3": ("臀", 5.0), "4": ("腿", 6.0)}
+# 組數選項: (組數, 每組次數)
+SCHEMES = {"1": (3, 15), "2": (4, 12)}
+MOVEMENTS_PER_PART = 4    # 假設每個部位做 4 個動作
+SEC_PER_REP, REST_SEC = 4, 90
+
+PROTEIN_PER_KG, FAT_PER_KG = 1.6, 0.8
+MIN_ENERGY_AVAILABILITY = 30   # (攝取 - 運動消耗) / 除脂體重，低於此值對身體不利
+EXTREME_DEFICIT = 600          # 單日赤字超過此值視為過大
+BALANCE_MARGIN = 100           # 估算誤差內視為持平
+MIN_LIFT_DAYS = 2              # 7 天內建議的重訓天數
+
+
+class BodySystem:
+    """依個人資料與某一天的體重做計算"""
+
+    def __init__(self, profile: dict, weight: Optional[float] = None):
+        self.weight = weight or profile["weight_kg"]
+        self.lean_mass = self.weight * (1 - profile["body_fat"] / 100)
+        self.bmr = 370 + 21.6 * self.lean_mass              # Katch-McArdle (用體脂算)
+        self.tdee = self.bmr * profile["activity"]          # 不含運動
+        self.deficit = profile["deficit"]
+        self.bmi = self.weight / (profile["height_cm"] / 100) ** 2
+        self.target_protein_g = round(self.weight * PROTEIN_PER_KG)
+        self.min_fat_g = round(self.weight * FAT_PER_KG)
+        # 假設除脂體重不變，推算目標體重
+        self.target_weight = self.lean_mass / (1 - profile["target_body_fat"] / 100)
+        self.fat_to_lose = max(self.weight - self.target_weight, 0)
+        self.days_needed = self.fat_to_lose * 7700 / self.deficit
+
+    def burn(self, met: float, minutes: float) -> float:
+        # 扣掉 1 MET 的休息消耗 (TDEE 已經算過)，避免重複計算
+        return (met - 1) * 3.5 * self.weight / 200 * minutes
+
+    def daily_target(self, exercise_burn: float) -> dict:
+        # 熱量目標 = 總消耗 - 赤字，但不低於基礎代謝，也不低於能量可用性下限
+        kcal = max(self.tdee + exercise_burn - self.deficit, self.bmr,
+                   MIN_ENERGY_AVAILABILITY * self.lean_mass + exercise_burn)
+        protein, fat = self.target_protein_g, self.min_fat_g
+        carbs = max((kcal - protein * 4 - fat * 9) / 4, 0)
+        return {"kcal": kcal, "protein": protein, "fat": fat, "carbs": carbs}
+
+    def judge(self, total: dict, lift_days: int, finished: bool) -> tuple:
+        """回傳 (能量平衡, 判定, 提醒清單)。finished=False 代表這一天還沒結束"""
+        balance = total["kcal"] - (self.tdee + total["burn"])
+        if not total["kcal"]:
+            return balance, "未記錄飲食", []
+        if not finished:
+            return balance, "進行中（今天結束後再判定）", []
+
+        warnings = []
+        availability = (total["kcal"] - total["burn"]) / self.lean_mass
+        enough_protein = total["protein"] >= self.target_protein_g
+        missing = []
+        if not enough_protein:
+            missing.append("蛋白質不足")
+        if lift_days < MIN_LIFT_DAYS:
+            missing.append(f"7天內重訓少於{MIN_LIFT_DAYS}天")
+
+        if availability < MIN_ENERGY_AVAILABILITY:
+            result = "吃太少（扣掉運動後，能量不夠身體運作）"
+            warnings.append("若不是漏記，請多吃一點；長期如此會影響荷爾蒙、骨骼與恢復（知識庫：吃太少的風險）")
+        elif balance < -EXTREME_DEFICIT:
+            result = "赤字過大（容易掉肌肉、疲勞）"
+        elif balance < -BALANCE_MARGIN:
+            result = ("減脂條件良好（有赤字、蛋白質與重訓到位）" if not missing
+                      else f"有赤字，但保肌條件不足：{'、'.join(missing)}")
+        elif balance <= BALANCE_MARGIN:
+            result = "熱量約略持平"
+        else:
+            result = ("熱量盈餘（有利增肌，但減脂會停下來）" if not missing
+                      else f"熱量盈餘，且{'、'.join(missing)}")
+
+        if total["fat"] < self.min_fat_g:
+            warnings.append("脂肪偏低，長期可能影響荷爾蒙與脂溶性維生素吸收")
+        if total["burn"] and total["carbs"] < 2 * self.weight:
+            warnings.append("運動日碳水偏低，訓練表現與肝醣恢復可能較差")
+        return balance, result, warnings
+
+
+# ---------- 輸入工具 ----------
+def ask_yes_no(prompt: str) -> bool:
+    while True:
+        ans = input(f"{prompt} (y/n): ").strip().lower()
+        if ans in ("y", "yes", "是"):
+            return True
+        if ans in ("n", "no", "否"):
+            return False
+        print("  請輸入 y 或 n")
+
+
+def ask_number(prompt: str, low: float = 0, high: float = 100000, default: float = 0.0,
+               hint: str = "沒有直接按 Enter") -> float:
+    while True:
+        ans = input(f"{prompt} ({hint}): ").strip()
+        if not ans:
+            return default
+        try:
+            value = float(ans)
+            if low <= value <= high:
+                return value
+        except ValueError:
+            pass
+        print(f"  請輸入 {low:g} 到 {high:g} 之間的數字")
+
+
+def ask_choice(prompt: str, options: dict) -> str:
+    text = "  ".join(f"{k}.{v}" for k, v in options.items())
+    while True:
+        ans = input(f"{prompt} [{text}]: ").strip()
+        if ans in options:
+            return ans
+        print("  請輸入選項編號")
+
+
+def ask_date() -> str:
+    today = date.today()
+    while True:
+        ans = input("哪一天？ (Enter=今天，1=昨天，或輸入 年-月-日): ").strip()
+        if not ans:
+            return today.isoformat()
+        if ans == "1":
+            return (today - timedelta(days=1)).isoformat()
+        try:
+            day = datetime.strptime(ans, "%Y-%m-%d").date()
+            if day <= today:
+                return day.isoformat()
+            print("  不能記錄未來的日期")
+        except ValueError:
+            print("  日期格式為 年-月-日")
+
+
+# ---------- 檔案 ----------
+def load_json(path: Path, default):
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))  # 容許記事本加上的 BOM
+    except ValueError as err:
+        raise ValueError(f"{path.name} 格式損毀，請修正或改名後再執行 (原檔未被更動)") from err
+
+
+def save_json(path: Path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def backup_and_clear():
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    for path in (RECORD_FILE, WEIGHT_FILE, EXCEL_FILE):
+        if path.exists():
+            backup = path.with_name(f"{path.stem}_backup_{stamp}{path.suffix}")
+            path.rename(backup)
+            print(f"舊記錄已備份為 {backup.name}")
+
+
+# ---------- 個人資料 ----------
+def edit_profile(old: dict) -> dict:
+    print("\n--- 個人資料 (直接按 Enter 沿用括號裡的值) ---")
+    p = dict(old)
+    ans = input(f"性別 男/女 ({p['sex']}): ").strip()
+    if ans in ("男", "女"):
+        p["sex"] = ans
+
+    def ask(key, label, low, high):
+        p[key] = ask_number(label, low, high, p[key], f"{p[key]:g}")
+
+    ask("age", "年齡", 10, 100)
+    ask("height_cm", "身高 cm", 120, 230)
+    ask("weight_kg", "體重 kg", 30, 250)
+    ask("body_fat", "目前體脂率 %", 5, 60)
+    ask("target_body_fat", "目標體脂率 %", 5, 60)
+    print("日常活動量 (不含運動)：1.2 久坐 / 1.35 常走動或站立 / 1.5 體力勞動")
+    ask("activity", "活動係數", 1.1, 1.9)
+    ask("deficit", "每日熱量赤字 kcal (建議 200-500)", 50, 750)
+
+    if p["age"] < 18:
+        print("！未滿 18 歲仍在發育，不建議自行減脂，請先詢問醫師或營養師")
+    if p["weight_kg"] / (p["height_cm"] / 100) ** 2 < 18.5:
+        print("！BMI 低於 18.5 (過輕)，不建議再減重")
+    if p["target_body_fat"] < (18 if p["sex"] == "女" else 8):
+        print("！目標體脂偏低，可能影響健康，建議調高")
+    if p["target_body_fat"] >= p["body_fat"]:
+        print("！目標體脂沒有低於目前體脂，本工具的熱量目標是為減脂設計的")
+    save_json(PROFILE_FILE, p)
+    return p
+
+
+def load_profile() -> dict:
+    if PROFILE_FILE.exists():
+        return {**DEFAULT_PROFILE, **load_json(PROFILE_FILE, {})}
+    print("第一次使用，請先確認個人資料")
+    return edit_profile(DEFAULT_PROFILE)
+
+
+# ---------- 統計 ----------
+def summarize(entries: list) -> dict:
+    total = {k: sum(e[k] for e in entries) for k in ("kcal", "protein", "fat", "carbs", "burn")}
+    total["did_lifting"] = any(e["did_lifting"] for e in entries)
+    total["exercise"] = "、".join(e["exercise"] for e in entries if e["exercise"])
+    return total
+
+
+def group_by_date(records: list) -> dict:
+    grouped = {}
+    for r in records:
+        grouped.setdefault(r["date"], []).append(r)
+    return grouped
+
+
+def weight_on(weights: dict, day: str):
+    """該日或之前最近一次量的體重，沒有則回傳 None"""
+    past = [d for d in weights if d <= day]
+    return weights[max(past)] if past else None
+
+
+def days_back(day: str, n: int) -> str:
+    return (date.fromisoformat(day) - timedelta(days=n)).isoformat()
+
+
+def lift_days(records: list, day: str) -> int:
+    """含當天在內的 7 天裡，有重訓的天數"""
+    start = days_back(day, 6)
+    return len({r["date"] for r in records if r["did_lifting"] and start <= r["date"] <= day})
+
+
+def weight_trend(weights: dict, today: str) -> str:
+    """比較最近 7 天與前 7 天的平均體重，避免被單日水分變化誤導"""
+    def average(newest, oldest):
+        values = [w for d, w in weights.items() if days_back(today, oldest) <= d <= days_back(today, newest)]
+        return sum(values) / len(values) if len(values) >= 3 else None
+
+    now, before = average(0, 6), average(7, 13)
+    if now is None or before is None:
+        return "體重趨勢：資料不足 (前後兩週各量 3 次以上才能比較)"
+    change = now - before
+    rate = change / before * 100
+    if rate < -1:
+        note = "下降太快，可能掉到肌肉或水分，考慮多吃一點"
+    elif rate < -0.1:
+        note = "下降速度合理"
+    elif rate <= 0.1:
+        note = "大致持平；若連續 2-4 週如此，檢查漏記或把活動係數調低一點"
+    else:
+        note = "上升中；先檢查漏記，女性也要考慮生理期水分"
+    return f"體重趨勢：7日平均 {now:.1f}kg，比前一週 {change:+.1f}kg ({rate:+.1f}%)，{note}"
+
+
+# ---------- 記錄功能 ----------
+def entry_time(day: str) -> str:
+    return datetime.now().strftime("%H:%M") if day == date.today().isoformat() else "補記"
+
+
+def add_food(me: BodySystem, records: list, day: str):
+    print("\n--- 本次攝取 (只填這次吃的量) ---")
+    kcal = ask_number("熱量 kcal")
+    protein = ask_number("蛋白質 g")
+    fat = ask_number("脂肪 g")
+    carbs = ask_number("碳水 g")
+    if kcal == 0:  # 沒填熱量就用 4/4/9 換算
+        kcal = protein * 4 + carbs * 4 + fat * 9
+    if not kcal:
+        print("沒有輸入任何數值，未記錄")
+        return
+    records.append({"date": day, "time": entry_time(day), "kcal": kcal, "protein": protein,
+                    "fat": fat, "carbs": carbs, "burn": 0.0, "exercise": "", "did_lifting": False})
+    save_json(RECORD_FILE, records)
+    per_meal = me.weight * 0.3
+    if kcal >= 300 and protein < per_meal:
+        print(f"小提醒：正餐的蛋白質抓 {per_meal:.0f}g 以上，分散到三四餐較有利肌肉合成")
+
+
+def add_exercise(me: BodySystem, records: list, day: str):
+    burn, details, did_lifting = 0.0, [], False
+    minutes = ask_number("有氧分鐘數", high=600)
+    if minutes > 0:
+        name, met = CARDIO[ask_choice("有氧類型", {k: v[0] for k, v in CARDIO.items()})]
+        kcal = me.burn(met, minutes)
+        burn += kcal
+        details.append(f"{name}{minutes:g}分({kcal:.0f}kcal)")
+
+    if ask_yes_no("是否重訓？"):
+        names = {k: v[0] for k, v in LIFTING.items()}
+        while True:
+            text = "  ".join(f"{k}.{v}" for k, v in names.items())
+            raw = input(f"重訓部位 [{text}] (可多選，如 3,4): ")
+            parts = list(dict.fromkeys(raw.replace("，", ",").replace(",", " ").split()))
+            if parts and all(p in names for p in parts):
+                break
+            print("  請輸入選項編號")
+        schemes = {k: f"{reps}下x{sets}組" for k, (sets, reps) in SCHEMES.items()}
+        for p in parts:
+            name, met = LIFTING[p]
+            sets, reps = SCHEMES[ask_choice(f"{name}的組數", schemes)]
+            minutes = MOVEMENTS_PER_PART * sets * (reps * SEC_PER_REP + REST_SEC) / 60
+            kcal = me.burn(met, minutes)
+            burn += kcal
+            did_lifting = True
+            details.append(f"{name}{reps}下x{sets}組({kcal:.0f}kcal)")
+
+    if not details:
+        print("沒有輸入任何運動，未記錄")
+        return
+    records.append({"date": day, "time": entry_time(day), "kcal": 0.0, "protein": 0.0, "fat": 0.0,
+                    "carbs": 0.0, "burn": burn, "exercise": "、".join(details), "did_lifting": did_lifting})
+    save_json(RECORD_FILE, records)
+    print(f"已記錄，約多消耗 {burn:.0f} kcal")
+
+
+def add_weight(weights: dict, day: str):
+    print("建議固定在早上起床、如廁後、進食前量")
+    value = ask_number("體重 kg", 30, 250)
+    if value:
+        weights[day] = value
+        save_json(WEIGHT_FILE, weights)
+        print("已記錄 (同一天重複輸入會覆蓋)")
+
+
+def delete_entries(records: list, day: str):
+    """列出指定日期的記錄，讓使用者刪掉輸入錯的那幾筆 (其他日期不受影響)"""
+    while True:
+        todays = [r for r in records if r["date"] == day]
+        if not todays:
+            print(f"{day} 沒有飲食或運動記錄")
+            return
+        print(f"\n{day} 已記錄：")
+        for i, r in enumerate(todays, 1):
+            print(f"  {i}. {r['time']} 熱量{r['kcal']:g} 蛋白質{r['protein']:g} "
+                  f"脂肪{r['fat']:g} 碳水{r['carbs']:g} {r['exercise']}")
+        options = {str(i): r for i, r in enumerate(todays, 1)}
+        ans = input("輸入要刪除的編號，沒有直接按 Enter: ").strip()
+        if not ans:
+            return
+        if ans not in options:
+            print("  請輸入清單上的編號")
+        elif ask_yes_no(f"確定刪除第 {ans} 筆？"):
+            records[:] = [r for r in records if r is not options[ans]]
+            save_json(RECORD_FILE, records)
+            print("  已刪除")
+
+
+def show_summary(profile: dict, records: list, weights: dict, day: str):
+    me = BodySystem(profile, weight_on(weights, day))
+    total = summarize([r for r in records if r["date"] == day])
+    target = me.daily_target(total["burn"])
+    finished = day < date.today().isoformat()
+    lifted = lift_days(records, day)
+    balance, result, warnings = me.judge(total, lifted, finished)
+
+    print(f"\n===== {day} 累計 =====")
+    print(f"運動：{total['exercise'] or '無'}")
+    print(f"運動消耗 {total['burn']:.0f} kcal，總消耗 {me.tdee + total['burn']:.0f} kcal")
+    for key, label, unit in (("kcal", "熱量", "kcal"), ("protein", "蛋白質", "g"),
+                             ("fat", "脂肪", "g"), ("carbs", "碳水", "g")):
+        left = target[key] - total[key]
+        status = f"還可吃 {left:.0f}{unit}" if left >= 0 else f"已超過 {-left:.0f}{unit}"
+        if key in ("protein", "fat"):  # 這兩項是下限，超過不算問題
+            status = f"還差 {left:.0f}{unit}" if left > 0 else "已達標"
+        print(f"{label}：已攝取 {total[key]:.0f} / 目標 {target[key]:.0f}{unit} → {status}")
+    print(f"7 天內重訓 {lifted} 天 (建議至少 {MIN_LIFT_DAYS} 天)")
+    if finished:
+        print(f"能量平衡：{balance:+.0f} kcal (估算值，誤差約 ±10% 以上)")
+    print(f"判定：{result}")
+    for warning in warnings:
+        print(f"提醒：{warning}")
+    print(weight_trend(weights, day))
+
+
+def load_topics() -> list:
+    """回傳 [(標題, 內文)]"""
+    if not KNOWLEDGE_FILE.exists():
+        return []
+    blocks = KNOWLEDGE_FILE.read_text(encoding="utf-8-sig").split("\n## ")[1:]
+    return [tuple(part.strip() for part in (block + "\n").split("\n", 1)) for block in blocks]
+
+
+def show_knowledge():
+    topics = load_topics()
+    if not topics:
+        print(f"找不到 {KNOWLEDGE_FILE.name}，請確認它在程式旁的 docs 資料夾裡")
+        return
+    while True:
+        print("\n--- 身體知識 ---")
+        for i, (title, _) in enumerate(topics, 1):
+            print(f"  {i}. {title}")
+        ans = input("看哪一個？ (Enter 返回): ").strip()
+        if not ans:
+            return
+        if ans.isdigit() and 1 <= int(ans) <= len(topics):
+            title, body = topics[int(ans) - 1]
+            print(f"\n【{title}】\n{body.replace('**', '')}")
+        else:
+            print("  請輸入清單上的編號")
+
+
+# ---------- Excel (只用內建模組) ----------
+# 版面設定：每個分頁的大分類標題 (名稱, 佔幾欄, 顏色)
+GROUPS = {
+    "每日總結": [("日期", 3, "gray"), ("攝取", 4, "blue"), ("運動與熱量", 2, "green"),
+                ("剩餘額度", 4, "gold"), ("備註", 2, "gray")],
+    "明細": [("時間", 2, "gray"), ("攝取", 4, "blue"), ("運動", 2, "green")],
+}
+COLORS = {"gray": ("595959", "EDEDED"), "blue": ("2F5597", "D9E2F3"),
+          "green": ("548235", "E2EFDA"), "gold": ("BF8F00", "FFF2CC")}  # (大分類, 欄位標題)
+LEFT_COLUMNS = ("運動內容", "結果")                 # 這些欄靠左對齊
+# 儲存格樣式編號 (對應 styles_xml 的 cellXfs)
+CENTER, LEFT_WRAP, DATE, DECIMAL, INTEGER, FIRST_HEADER = 1, 2, 3, 4, 5, 6
+
+
+def styles_xml() -> str:
+    def font(size, color, bold=False):
+        return f'<font>{"<b/>" if bold else ""}<sz val="{size}"/><color rgb="FF{color}"/><name val="新細明體"/></font>'
+
+    def fill(color):
+        return f'<fill><patternFill patternType="solid"><fgColor rgb="FF{color}"/></patternFill></fill>'
+
+    def xf(num=0, font_id=0, fill_id=0, border=1, align="center"):
+        return (f'<xf numFmtId="{num}" fontId="{font_id}" fillId="{fill_id}" borderId="{border}" xfId="0" '
+                'applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">'
+                f'<alignment horizontal="{align}" vertical="center" wrapText="1"/></xf>')
+
+    fills = ['<fill><patternFill patternType="none"/></fill>', '<fill><patternFill patternType="gray125"/></fill>']
+    xfs = [xf(border=0), xf(), xf(align="left"), xf(164), xf(165), xf(1)]
+    for dark, light in COLORS.values():
+        xfs += [xf(font_id=2, fill_id=len(fills)), xf(font_id=1, fill_id=len(fills) + 1)]
+        fills += [fill(dark), fill(light)]
+
+    side = '<color rgb="FFBFBFBF"/>'
+    thin = "".join(f'<{s} style="thin">{side}</{s}>' for s in ("left", "right", "top", "bottom"))
+    return ('<?xml version="1.0" encoding="UTF-8"?>'
+            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<numFmts count="2"><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/>'
+            '<numFmt numFmtId="165" formatCode="#,##0.0"/></numFmts>'
+            f'<fonts count="3">{font(12, "000000")}{font(12, "000000", True)}{font(13, "FFFFFF", True)}</fonts>'
+            f'<fills count="{len(fills)}">{"".join(fills)}</fills>'
+            f'<borders count="2"><border/><border>{thin}</border></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+            f'<cellXfs count="{len(xfs)}">{"".join(xfs)}</cellXfs>'
+            '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+            '<dxfs count="1"><dxf><font><b/><color rgb="FF9C0006"/></font>'
+            '<fill><patternFill><bgColor rgb="FFFFC7CE"/></patternFill></fill></dxf></dxfs>'
+            '</styleSheet>')
+
+
+def sheet_xml(name: str, rows: list) -> str:
+    heads = rows[0]
+    letters = [chr(ord("A") + i) for i in range(len(heads))]
+
+    def cell(ref, value, style):
+        if isinstance(value, (int, float)):
+            return f'<c r="{ref}" s="{style}"><v>{value}</v></c>'
+        return f'<c r="{ref}" s="{style}" t="inlineStr"><is><t>{escape(str(value))}</t></is></c>'
+
+    def row(number, cells, height):
+        return f'<row r="{number}" ht="{height}" customHeight="1">{"".join(cells)}</row>'
+
+    # 第 1 列大分類、第 2 列欄位標題
+    top, sub, merges, col = [], [], [], 0
+    for title, span, color in GROUPS[name]:
+        style = FIRST_HEADER + 2 * list(COLORS).index(color)
+        for i in range(col, col + span):
+            top.append(cell(f"{letters[i]}1", title if i == col else "", style))
+            sub.append(cell(f"{letters[i]}2", heads[i], style + 1))
+        merges.append(f"{letters[col]}1:{letters[col + span - 1]}1")
+        col += span
+    body = [row(1, top, 24), row(2, sub, 30)]
+
+    # 欄寬依最長的內容決定，列高依行數決定，避免文字被擋住
+    def text_width(text):
+        # 中文與全形字算兩格寬
+        return max(sum(2 if ord(ch) > 0x2E7F else 1 for ch in line) for line in text.split("\n"))
+
+    widths = [text_width(head) for head in heads]
+    for number, values in enumerate(rows[1:], 3):
+        cells, line_count = [], 1
+        for i, (letter, head, value) in enumerate(zip(letters, heads, values)):
+            shown = str(value)
+            if head in LEFT_COLUMNS:
+                style = LEFT_WRAP
+                value = shown = shown.replace("、", "\n")  # 一個運動項目一行
+                line_count = max(line_count, shown.count("\n") + 1)
+            elif head == "日期":
+                style, value = DATE, (date.fromisoformat(value) - date(1899, 12, 30)).days
+            elif head == "第幾天":
+                style = INTEGER
+            elif isinstance(value, (int, float)):
+                style, shown = DECIMAL, f"{value:,.1f}"
+            else:
+                style = CENTER
+            widths[i] = max(widths[i], text_width(shown))
+            cells.append(cell(f"{letter}{number}", value, style))
+        body.append(row(number, cells, 20 * line_count + 6))
+
+    cols = "".join(f'<col min="{i}" max="{i}" customWidth="1" width="{round(w * 1.15) + 4}"/>'
+                   for i, w in enumerate(widths, 1))
+
+    # 剩餘額度變成負數 (超標) 時標紅
+    remaining = [letter for letter, h in zip(letters, heads) if h.startswith("剩餘")]
+    highlight = ""
+    if remaining:
+        highlight = (f'<conditionalFormatting sqref="{remaining[0]}3:{remaining[-1]}{len(rows) + 1}">'
+                     '<cfRule type="cellIs" dxfId="0" priority="1" operator="lessThan">'
+                     '<formula>0</formula></cfRule></conditionalFormatting>')
+
+    merge_xml = "".join(f'<mergeCell ref="{m}"/>' for m in merges)
+    return ('<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetViews><sheetView workbookViewId="0">'
+            '<pane xSplit="2" ySplit="2" topLeftCell="C3" activePane="bottomRight" state="frozen"/>'
+            '</sheetView></sheetViews>'
+            '<sheetFormatPr defaultRowHeight="15"/>'
+            f'<cols>{cols}</cols><sheetData>{"".join(body)}</sheetData>'
+            f'<mergeCells count="{len(merges)}">{merge_xml}</mergeCells>'
+            f"{highlight}</worksheet>")
+
+
+def write_xlsx(path: Path, sheets: dict):
+    ns = "http://schemas.openxmlformats.org"
+    head = '<?xml version="1.0" encoding="UTF-8"?>'
+    ids = range(1, len(sheets) + 1)
+    files = {
+        "[Content_Types].xml": head
+        + f'<Types xmlns="{ns}/package/2006/content-types">'
+        + '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        + '<Default Extension="xml" ContentType="application/xml"/>'
+        + '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        + "".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' for i in ids)
+        + '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        + "</Types>",
+        "_rels/.rels": head
+        + f'<Relationships xmlns="{ns}/package/2006/relationships">'
+        + f'<Relationship Id="rId1" Type="{ns}/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        + "</Relationships>",
+        "xl/workbook.xml": head
+        + f'<workbook xmlns="{ns}/spreadsheetml/2006/main" xmlns:r="{ns}/officeDocument/2006/relationships"><sheets>'
+        + "".join(f'<sheet name="{escape(n)}" sheetId="{i}" r:id="rId{i}"/>' for i, n in zip(ids, sheets))
+        + "</sheets></workbook>",
+        "xl/_rels/workbook.xml.rels": head
+        + f'<Relationships xmlns="{ns}/package/2006/relationships">'
+        + "".join(f'<Relationship Id="rId{i}" Type="{ns}/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>' for i in ids)
+        + f'<Relationship Id="rIdStyles" Type="{ns}/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        + "</Relationships>",
+        "xl/styles.xml": styles_xml(),
+    }
+    for i, (name, rows) in zip(ids, sheets.items()):
+        files[f"xl/worksheets/sheet{i}.xml"] = sheet_xml(name, rows)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, content in files.items():
+            z.writestr(name, content)
+
+
+def export_excel(profile: dict, records: list, weights: dict):
+    daily = [["第幾天", "日期", "體重kg", "攝取kcal", "蛋白質g", "脂肪g", "碳水g", "運動消耗kcal",
+              "能量平衡kcal", "剩餘kcal", "剩餘蛋白質g", "剩餘脂肪g", "剩餘碳水g", "運動內容", "結果"]]
+    by_date = group_by_date(records)
+    days = sorted(set(by_date) | set(weights))
+    first = date.fromisoformat(days[0])
+    for day in days:
+        me = BodySystem(profile, weight_on(weights, day))
+        total = summarize(by_date.get(day, []))
+        target = me.daily_target(total["burn"])
+        balance, result, _ = me.judge(total, lift_days(records, day), day < date.today().isoformat())
+        daily.append(
+            [(date.fromisoformat(day) - first).days + 1, day, weights.get(day, "")]
+            + [round(total[k], 1) for k in ("kcal", "protein", "fat", "carbs", "burn")]
+            + [round(balance, 1) if total["kcal"] else ""]
+            + [round(target[k] - total[k], 1) for k in ("kcal", "protein", "fat", "carbs")]
+            + [total["exercise"], result])
+
+    detail = [["日期", "時間", "攝取kcal", "蛋白質g", "脂肪g", "碳水g", "運動消耗kcal", "運動內容"]]
+    for r in sorted(records, key=lambda r: r["date"]):
+        detail.append([r["date"], r["time"]]
+                      + [round(r[k], 1) for k in ("kcal", "protein", "fat", "carbs", "burn")]
+                      + [r["exercise"]])
+    write_xlsx(EXCEL_FILE, {"每日總結": daily, "明細": detail})
+
+
+# ---------- 主程式 ----------
+MENU = {"1": "記飲食", "2": "記運動", "3": "記體重", "4": "看某天摘要", "5": "刪除錯誤記錄",
+        "6": "身體知識", "7": "匯出 Excel", "8": "修改個人資料", "9": "清空記錄", "0": "離開"}
+
+
+def show_header(profile: dict, weights: dict):
+    me = BodySystem(profile, weight_on(weights, date.today().isoformat()))
+    print(f"\n=== 身體記錄系統 ({profile['age']:g}歲{profile['sex']}性 {profile['height_cm']:g}cm "
+          f"{me.weight:g}kg 體脂{profile['body_fat']:g}% BMI {me.bmi:.1f}) ===")
+    print(f"BMR {me.bmr:.0f} / 不含運動總消耗 {me.tdee:.0f} kcal")
+    if me.fat_to_lose:
+        print(f"目標體脂 {profile['target_body_fat']:g}%：約 {me.target_weight:.1f}kg，"
+              f"需減脂 {me.fat_to_lose:.1f}kg，至少約 {me.days_needed:.0f} 天 (實際通常更久)")
+
+
+def main():
+    profile = load_profile()
+    records = load_json(RECORD_FILE, [])
+    weights = load_json(WEIGHT_FILE, {})
+    show_header(profile, weights)
+    today = date.today().isoformat()
+    if any(r["date"] < today for r in records):
+        show_summary(profile, records, weights, max(r["date"] for r in records if r["date"] < today))
+
+    while True:
+        print("\n" + "  ".join(f"{k}.{v}" for k, v in MENU.items()))
+        choice = input("請選擇: ").strip()
+        if choice == "0":
+            return
+        if choice in ("1", "2", "3", "4", "5"):
+            day = ask_date()
+            me = BodySystem(profile, weight_on(weights, day))
+            if choice == "1":
+                add_food(me, records, day)
+            elif choice == "2":
+                add_exercise(me, records, day)
+            elif choice == "3":
+                add_weight(weights, day)
+            elif choice == "5":
+                delete_entries(records, day)
+            show_summary(profile, records, weights, day)
+        elif choice == "6":
+            show_knowledge()
+        elif choice == "7":
+            if not records and not weights:
+                print("還沒有任何記錄")
+                continue
+            try:
+                export_excel(profile, records, weights)
+                print(f"已寫入 {EXCEL_FILE}")
+            except PermissionError:
+                print("寫入失敗：請先關閉 Excel 檔案再匯出一次")
+        elif choice == "8":
+            profile = edit_profile(profile)
+            show_header(profile, weights)
+        elif choice == "9":
+            if input("舊記錄會改名備份。確定請輸入「清空」: ").strip() == "清空":
+                try:
+                    backup_and_clear()
+                finally:  # 即使中途失敗，記憶體也要和檔案一致
+                    records = load_json(RECORD_FILE, [])
+                    weights = load_json(WEIGHT_FILE, {})
+        else:
+            print("  請輸入選項編號")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        print("\n已中止")
+    except Exception:
+        traceback.print_exc()  # 印出錯誤，避免雙擊執行時視窗直接消失
+    finally:
+        try:
+            input("\n按 Enter 關閉視窗...")
+        except (KeyboardInterrupt, EOFError):
+            pass
