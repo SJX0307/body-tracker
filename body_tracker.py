@@ -45,6 +45,8 @@ EXTREME_DEFICIT = 600          # 單日赤字超過此值視為過大
 BALANCE_MARGIN = 100           # 估算誤差內視為持平
 MIN_LIFT_DAYS = 2              # 7 天內建議的重訓天數
 CHEAT_GAP_DAYS = 7             # 兩個作弊日建議至少相隔幾天 (依據見 docs/knowledge.md)
+CHEAT_NOTICE_DAYS = 7          # 幾天內有預定的作弊日時，今天的摘要會提示
+CHEAT_AHEAD_DAYS = 90          # 作弊日最多可以提前幾天安排，避免年份打錯
 
 # 目標設定 (依據見 docs/knowledge.md「增肌與體態目標」)
 LOSE, MAINTAIN, GAIN = "lose", "maintain", "gain"
@@ -321,21 +323,28 @@ def confirm_save() -> bool:
     return True
 
 
-def ask_date() -> str:
+def ask_date(ahead: int = 0, planned=()) -> str:
+    """選日期。ahead 是最多可選到幾天後 (0 代表不能選未來)；planned 裡的日期一律可選"""
     today = date.today()
+    shortcuts = {"": 0, "1": -1}
+    if ahead:
+        shortcuts["2"] = 1
+    hint = "，2=明天" if ahead else ""
     while True:
-        ans = read("哪一天？ (Enter=今天，1=昨天，或輸入 年-月-日): ")
-        if not ans:
-            return today.isoformat()
-        if ans == "1":
-            return (today - timedelta(days=1)).isoformat()
+        ans = read(f"哪一天？ (Enter=今天，1=昨天{hint}，或輸入 年-月-日): ")
+        if ans in shortcuts:
+            return (today + timedelta(days=shortcuts[ans])).isoformat()
         try:
             day = datetime.strptime(ans, "%Y-%m-%d").date()
-            if day <= today:
-                return day.isoformat()
-            print("  不能記錄未來的日期")
         except ValueError:
             print("  日期格式為 年-月-日")
+            continue
+        if (day - today).days <= ahead or day.isoformat() in planned:
+            return day.isoformat()
+        if ahead:
+            print(f"  最多只能提前安排 {ahead} 天 (到 {today + timedelta(days=ahead)})，請檢查年份")
+        else:
+            print("  不能選未來的日期；要提前安排作弊日請用選單 11")
 
 
 # ---------- 檔案 ----------
@@ -762,6 +771,18 @@ def days_back(day: str, n: int) -> str:
     return (date.fromisoformat(day) - timedelta(days=n)).isoformat()
 
 
+def days_until(day: str) -> int:
+    """從今天到該日還有幾天，過去的日期是負數"""
+    return (date.fromisoformat(day) - date.today()).days
+
+
+def day_label(day: str) -> str:
+    """未來日期的說法，例如「明天 (2026-01-02)」"""
+    days = days_until(day)
+    name = {1: "明天", 2: "後天"}.get(days, f"{days} 天後")
+    return f"{name} ({day})"
+
+
 def lift_days(records: list, day: str) -> int:
     """含當天在內的 7 天裡，有重訓的天數"""
     start = days_back(day, 6)
@@ -914,7 +935,8 @@ def add_weight(weights: dict, day: str):
 def toggle_cheat_day(cheat_days: set, day: str):
     """標記或取消作弊日"""
     marked = day in cheat_days
-    if not ask_yes_no(f"{day} 已是作弊日，要取消嗎？" if marked else f"把 {day} 標記為作弊日？"):
+    name = day_label(day) if days_until(day) > 0 else day
+    if not ask_yes_no(f"{name} 已是作弊日，要取消嗎？" if marked else f"把 {name} 標記為作弊日？"):
         print("未變更")
         return
     changed = cheat_days ^ {day}
@@ -958,6 +980,29 @@ def delete_entries(records: list, day: str):
                 print("  已刪除")
 
 
+def print_cheat_range(me: BodySystem, burn: float, label: str = "作弊日建議範圍"):
+    advice = me.cheat_range(burn)
+    (low, high), (carbs_low, carbs_high) = advice["kcal"], advice["carbs"]
+    kcal_text, carbs_text = f"{low:.0f}-{high:.0f}", f"{carbs_low:.0f}-{carbs_high:.0f}"
+    if me.goal and me.direction != LOSE and high - low < 1:
+        print(f"{DIRECTIONS[me.direction]}時平常就吃到總消耗左右或以上，不需要再加量，照平常的目標即可")
+        kcal_text, carbs_text = f"約 {low:.0f}", f"約 {carbs_low:.0f}"
+    print(f"{label}：熱量 {kcal_text} kcal，蛋白質 {advice['protein']:.0f}g 以上，"
+          f"脂肪約 {advice['fat']:.0f}g，碳水 {carbs_text}g (知識庫：作弊日怎麼吃)")
+
+
+def show_cheat_plan(profile: dict, records: list, weights: dict, day: str, cheat_days):
+    """預定的作弊日還沒到，沒有記錄可以摘要，改為顯示預估範圍和今天的建議"""
+    print(f"\n===== 預定作弊日：{day_label(day)} =====")
+    print_cheat_range(BodySystem(profile, weight_on(weights, day)), 0, "預估建議範圍")
+    print("這是用目前的體重、當天不運動來預估；到了當天，會依實際的體重和運動記錄更新")
+    print("在那之前照平常的目標吃就好，不用預先少吃或多運動")
+    today = date.today().isoformat()
+    total = summarize([r for r in records if r["date"] == today])
+    me = BodySystem(profile, weight_on(weights, today))
+    print(f"今天的建議：{me.advise(total, today in cheat_days)}")
+
+
 def show_summary(profile: dict, records: list, weights: dict, day: str, cheat_days=()):
     me = BodySystem(profile, weight_on(weights, day))
     total = summarize([r for r in records if r["date"] == day])
@@ -969,17 +1014,15 @@ def show_summary(profile: dict, records: list, weights: dict, day: str, cheat_da
 
     print(f"\n===== {day} 累計{' (作弊日)' if cheat else ''} =====")
     if cheat:
-        advice = me.cheat_range(total["burn"])
-        (low, high), (carbs_low, carbs_high) = advice["kcal"], advice["carbs"]
         print("作弊日：照常記錄，不判定吃太多。其他天照原本的目標，不用刻意少吃或多運動來補償")
-        kcal_text, carbs_text = f"{low:.0f}-{high:.0f}", f"{carbs_low:.0f}-{carbs_high:.0f}"
-        if me.goal and me.direction != LOSE and high - low < 1:
-            print(f"{DIRECTIONS[me.direction]}時平常就吃到總消耗左右或以上，不需要再加量，照平常的目標即可")
-            kcal_text, carbs_text = f"約 {low:.0f}", f"約 {carbs_low:.0f}"
-        print(f"作弊日建議範圍：熱量 {kcal_text} kcal，蛋白質 {advice['protein']:.0f}g 以上，"
-              f"脂肪約 {advice['fat']:.0f}g，碳水 {carbs_text}g (知識庫：作弊日怎麼吃)")
+        print_cheat_range(me, total["burn"])
+        high = me.cheat_range(total["burn"])["kcal"][1]
         if finished and total["kcal"] > high + BALANCE_MARGIN:  # 當天還沒結束時由判定說明
             print(f"比建議範圍多 {total['kcal'] - high:.0f} kcal，供參考；接下來照平常的目標吃就好")
+    coming = [d for d in cheat_days if 0 < days_until(d) <= CHEAT_NOTICE_DAYS]
+    if coming and days_until(day) == 0:
+        usual = "" if cheat else "今天照平常的目標吃，"
+        print(f"預定：{day_label(min(coming))} 是作弊日。{usual}不用預先少吃或多運動")
     if me.goal:
         print(f"目標方向：{DIRECTIONS[me.direction]}")
     print(f"運動：{total['exercise'] or '無'}")
@@ -1198,6 +1241,10 @@ def export_excel(profile: dict, records: list, weights: dict, cheat_days=()):
     days = sorted(set(by_date) | set(weights) | set(cheat_days))
     first = date.fromisoformat(days[0])
     for day in days:
+        if days_until(day) > 0 and day not in by_date and day not in weights:  # 預定的作弊日，還沒有數字
+            row = [(date.fromisoformat(day) - first).days + 1, day] + [""] * (len(daily[0]) - 3)
+            daily.append(row + [f"{CHEAT_LABEL}：預定，日期還沒到"])
+            continue
         me = BodySystem(profile, weight_on(weights, day))
         total = summarize(by_date.get(day, []))
         target = me.daily_target(total["burn"])
@@ -1277,7 +1324,10 @@ def run_dated(choice: str, profile: dict, records: list, weights: dict, cheat_da
     print("(任何欄位輸入 - 可返回上一步)")
     while True:
         try:
-            day = ask_date()
+            if choice == "11":
+                day = ask_date(CHEAT_AHEAD_DAYS, cheat_days)
+            else:
+                day = ask_date(planned=cheat_days if choice == "4" else ())
         except Back:
             return
         me = BodySystem(profile, weight_on(weights, day))
@@ -1294,7 +1344,10 @@ def run_dated(choice: str, profile: dict, records: list, weights: dict, cheat_da
                 toggle_cheat_day(cheat_days, day)
         except Back:
             continue
-        show_summary(profile, records, weights, day, cheat_days)
+        if days_until(day) <= 0:
+            show_summary(profile, records, weights, day, cheat_days)
+        elif day in cheat_days:
+            show_cheat_plan(profile, records, weights, day, cheat_days)
         return
 
 
